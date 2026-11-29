@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { loadIdentity, saveName } = require('../lib/client-identity');
-const { browserIdentity, ID_KEY, NAME_KEY, DEFAULT_NAME } = require('../public/tab-share');
+const { browserIdentity, createOwnerBanner, ID_KEY, NAME_KEY, DEFAULT_NAME } = require('../public/tab-share');
 
 test('desktop identity keeps its id, defaults the name to the OS user, and saves a new one', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-tabs-identity-'));
@@ -41,4 +41,32 @@ test('browser identity makes an id once and asks for a name only when none is st
 test('browser identity falls back to a default name when the prompt is dismissed', () => {
   const identity = browserIdentity(fakeStorage(), fakeCrypto, () => null);
   assert.strictEqual(identity.name, DEFAULT_NAME);
+});
+
+// ── The "X is driving this tab" banner ──
+
+function fakeParent(position = 'static') {
+  const made = [];
+  const doc = {
+    createElement: () => {
+      const el = { style: {}, children: [], append(...kids) { this.children.push(...kids); }, addEventListener() {} };
+      made.push(el);
+      return el;
+    },
+    defaultView: { getComputedStyle: () => ({ position }) },
+  };
+  const parent = { ownerDocument: doc, style: {}, appendChild() {} };
+  return { parent, bar: () => made[0] };
+}
+
+test('a pinned banner is fixed to the window and leaves its parent alone; an unpinned one sits in its parent', () => {
+  const pinned = fakeParent();
+  createOwnerBanner(pinned.parent, { onClaim() {}, pinned: true });
+  assert.match(pinned.bar().style.cssText, /^position:fixed;top:0;/);
+  assert.equal(pinned.parent.style.position, undefined);
+
+  const inside = fakeParent();
+  createOwnerBanner(inside.parent, { onClaim() {} });
+  assert.match(inside.bar().style.cssText, /^position:absolute;top:0;/);
+  assert.equal(inside.parent.style.position, 'relative');
 });

@@ -78,13 +78,18 @@
   /**
    * A bar over the terminal while someone else drives. update(ownerMsg, me)
    * shows or hides it; onClaim runs when "Take this tab" is clicked.
+   *
+   * pinned: fix the bar to the top of the window instead of the top of its
+   * parent. A watcher's terminal is drawn at the driver's size, which can be
+   * larger than the watcher's window, and whatever scrolls to show it must
+   * not carry away the only way to take the tab.
    */
-  function createOwnerBanner(parent, { onClaim }) {
+  function createOwnerBanner(parent, { onClaim, pinned = false }) {
     const doc = parent.ownerDocument;
     const bar = doc.createElement('div');
     bar.className = 'owner-banner';
     bar.style.cssText = [
-      'position:absolute', 'top:0', 'left:50%', 'transform:translateX(-50%)', 'z-index:50',
+      `position:${pinned ? 'fixed' : 'absolute'}`, 'top:0', 'left:50%', 'transform:translateX(-50%)', 'z-index:50',
       'display:none', 'align-items:center', 'gap:10px', 'padding:4px 6px 4px 12px',
       'border-radius:0 0 8px 8px', 'font:12px system-ui,sans-serif',
       'background:rgba(30,30,46,0.92)', 'color:#e0e0e0', 'border:1px solid #555', 'border-top:none',
@@ -96,7 +101,7 @@
     btn.style.cssText = 'font:inherit;padding:2px 10px;border-radius:4px;border:1px solid #888;background:#3a3a5a;color:#fff;cursor:pointer';
     btn.addEventListener('click', () => onClaim());
     bar.append(text, btn);
-    if (doc.defaultView.getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
+    if (!pinned && doc.defaultView.getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
     parent.appendChild(bar);
 
     let flashTimer = null;

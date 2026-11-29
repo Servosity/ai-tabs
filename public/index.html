@@ -36,6 +36,11 @@
 
     /* Terminal fills the entire viewport (minus the statusline when shown) */
     #terminal { position: absolute; inset: 0; padding: 4px; }
+    /* Watching a tab someone else drives: the terminal is drawn at their size,
+       which can be larger than this window. The overflow stays inside the
+       terminal box, with scrollbars to reach all of it, and the page itself
+       never scrolls. */
+    #terminal.watching { overflow: auto; }
     .xterm { height: 100%; }
     .xterm-viewport { overflow-y: auto !important; }
     /* Theme the terminal scrollbar — the default white track reads as a
@@ -1153,6 +1158,7 @@
         let me = null;          // this client's { id, name }
         let ownerState = null;  // last {type:'owner'} from the server
         const ownerBanner = TabShare.createOwnerBanner(document.body, {
+          pinned: true,
           onClaim: () => {
             if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'claim-tab' }));
           },
@@ -1174,10 +1180,24 @@
           if (watching() && cols && rows && (term.cols !== cols || term.rows !== rows)) term.resize(cols, rows);
         }
 
+        // The page is not meant to scroll (html and body hide their
+        // overflow), but a hidden overflow still scrolls when the browser
+        // brings the focused cursor into view, and then nothing scrolls it
+        // back. Keep the overflow in the terminal box and undo any page scroll.
+        function containOverflow() {
+          container.classList.toggle('watching', watching());
+          if (!watching()) container.scrollTop = container.scrollLeft = 0;
+          const page = document.scrollingElement || document.documentElement;
+          if (page.scrollTop || page.scrollLeft) page.scrollTop = page.scrollLeft = 0;
+          if (document.body.scrollTop || document.body.scrollLeft) document.body.scrollTop = document.body.scrollLeft = 0;
+        }
+        window.addEventListener('scroll', containOverflow, { passive: true });
+
         function onOwner(msg) {
           const wasDriving = !watching();
           ownerState = msg;
           ownerBanner.update(msg, me);
+          containOverflow();
           if (watching()) followSize(msg.cols, msg.rows);
           else if (!wasDriving) pushSize();
         }
