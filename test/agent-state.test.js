@@ -29,6 +29,7 @@ test('working from a prompt until a turn ends with nothing left running', () => 
     [hook('PreToolUse', { tool_name: 'AskUserQuestion' }), WORKING],
     [hook('Stop', { background_tasks: [{ type: 'shell', status: 'running' }] }), WORKING],
     [hook('Stop', { stop_hook_active: true }), WORKING],
+    [hook('Stop', { background_tasks: [], session_crons: [{ id: 'c1' }] }), WORKING],
     [hook('Stop', { background_tasks: [{ type: 'subagent', status: 'completed' }] }), WAITING],
   ];
   for (const [payload, expected] of steps) {
@@ -36,7 +37,7 @@ test('working from a prompt until a turn ends with nothing left running', () => 
     state.applyHook(1, payload);
     assert.equal(state.get(1).state, expected, payload.hook_event_name);
   }
-  assert.equal(state.get(1).since, 1070, 'since moves only when the state does');
+  assert.equal(state.get(1).since, 1080, 'since moves only when the state does');
 });
 
 test('a new session id replaces the old one (after /clear), from either source', () => {

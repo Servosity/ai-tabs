@@ -18,7 +18,9 @@ function setup() {
   const file = path.join(dir, 'tabs.json');
   const clock = { t: T0 };
   const make = () => createTabStore({ file, now: () => clock.t });
-  return { file, clock, make, store: make() };
+  const store = make();
+  store.begin(canResume); // this run owns the list
+  return { file, clock, make, store };
 }
 
 /** A store with two Claude tabs and a plain shell, all reported by their agents. */
@@ -79,6 +81,29 @@ test('a deliberate quit leaves nothing; a frozen list survives everything ending
   const { pending, planned } = restart.make().begin(canResume);
   assert.equal(planned, true);
   assert.equal(pending.length, 2);
+});
+
+test('a store that never took the list over writes nothing', () => {
+  const { file, make, store } = setup();
+  threeTabs(store);
+  store.flush();
+  const bystander = make(); // a second server process that found the port taken
+  bystander.add(9, { cwd: 'C:\\p\\nine', agentId: 'claude' });
+  bystander.clear();
+  bystander.flush();
+  assert.equal(readSnapshot(file).tabs.length, 3);
+});
+
+test('a frozen list keeps tabs that ended before the freeze, however long shutdown takes', () => {
+  const { make, store, clock } = setup();
+  threeTabs(store);
+  store.ended(1); // Windows ended this shell first
+  store.freeze();
+  clock.t += ENDED_GRACE_MS * 10;
+  store.flush();
+  // savedAt moved with the clock, so the tab reads as long ended: the freeze
+  // time is what counts.
+  assert.deepEqual(make().begin(canResume).pending.map((t) => t.agentSessionId).sort(), [SID_A, SID_B]);
 });
 
 test('pending tabs stay on disk until restored, across another failed run', () => {

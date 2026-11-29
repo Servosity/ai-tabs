@@ -221,6 +221,19 @@ If the server is unreachable or the password is wrong, the server picker shows t
 the client's `data/settings.json` — use remote mode only over a trusted LAN,
 Tailscale, or VPN (see [Security](#security)).
 
+## Recovery
+
+ai-tabs brings itself back without an outside helper. The server owns the terminals and outlives the window, so most failures cost nothing:
+
+- **The window dies** (a crash, a kill): the server reopens it about ten seconds later and the new window attaches to the sessions, which never stopped. At most three reopens an hour. A window you close or quit is not reopened.
+- **The server dies, or the machine restarts**: the open tabs are saved in `data/tabs.json` as they change. The next server reopens each agent tab that can resume its own session (Claude Code today), with its title, pin, mute and order. An agent that was working is told to check where it left off and keep going; one that was waiting just reopens. A window whose server died starts it again by itself. After a restart of the machine ai-tabs has to be started for this to happen (the installer's "start on login" shortcut does that).
+- **An update is installed** (the version in `package.json` differs from the one running): ai-tabs restarts itself onto it once every tab is a resumable agent waiting for you, nothing has been typed or drawn for a moment, and the install finished two minutes ago. A plain shell, another agent, or an agent in the middle of something holds the restart back.
+- **A session nobody is looking at** (its window crashed, a laptop slept) is kept for `sessions.retentionHours` in `data/settings.json` (12 by default) and never ended while no desktop app is connected. Closing a tab or a window still ends its sessions at once.
+
+Plain shells and agents with no resume support are not reopened. A deliberate quit reopens nothing. What happened and why is in `data/crash.log` (crashes, reopens, restores, what a waiting update is waiting for); main-process crash dumps are under the app's `Crashpad` folder.
+
+`GET /api/version` returns a `capabilities` array naming what the running server does by itself: `relaunch-window`, `restore-tabs`, `apply-update`. `GET /api/tabs` shows the saved list. `POST /api/open-tab` accepts `agent` with `resume` (that agent's own session id) and an optional one-line `prompt`, and opens a normal agent tab on that session.
+
 ## Port
 
 ai-tabs runs on port **25283** ("CLAUD" on a phone keypad). Change it in `server.js` if needed.

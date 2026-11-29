@@ -124,6 +124,11 @@ test('the hook config subscribes to attention and lifecycle events, never Subage
   assert.deepEqual(Object.keys(hooks).sort(), ['Notification', 'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit']);
   assert.equal(shouldSignalAttention({ hook_event_name: 'SessionStart' }), false);
   assert.equal(shouldSignalAttention({ hook_event_name: 'UserPromptSubmit' }), false);
+  // A prompt is held until its hooks return: the lifecycle ones must not hold it.
+  assert.deepEqual(
+    ['SessionStart', 'UserPromptSubmit', 'Stop'].map((event) => hooks[event][0].hooks[0].async === true),
+    [true, true, false],
+  );
   assert.ok(!('SubagentStop' in hooks));
   assert.ok(!('PostToolUse' in hooks));
 

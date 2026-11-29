@@ -460,7 +460,14 @@ function connectControlWs() {
         // the slot — direct evidence of a peer. See knownControlPeer above.
         if (!isController) knownControlPeer = true;
         controlLog(`[control] control-ready received, sessions=${(msg.sessions||[]).length}, isController=${isController}, controller=${JSON.stringify(msg.controller || null)}, restoring=${msg.restoring || 0}`);
-        if (serverBoot && msg.boot && msg.boot !== serverBoot) dropTabsOfLostServer();
+        if (serverBoot && msg.boot && msg.boot !== serverBoot) {
+          // Every tab of the lost server is closed; there is nothing to
+          // reconcile, only the new server's sessions to show.
+          serverBoot = msg.boot;
+          dropTabsOfLostServer();
+          adoptSessions(msg.sessions || []);
+          break;
+        }
         if (msg.boot) serverBoot = msg.boot;
         onControlReady(msg.sessions || [], msg.controller || null, msg.restoring || 0);
         break;
@@ -649,15 +656,24 @@ function relaunchApp() {
 function dropTabsOfLostServer() {
   controlLog('[control] a new server process answered: closing the tabs of the lost one');
   crashLog.record('server-replaced', 'the server process changed under this window');
-  for (const state of windows.values()) {
+  // A window left with no tab closes, and the last window closing quits the
+  // app, which would shut the new server down before it reopened anything.
+  // So make sure one window keeps a page that is not a dead session.
+  const survives = (state) => state.tabs.some((tab) => tab.locked || !tab.terminal);
+  const all = [...windows.values()];
+  if (all.length > 0 && !all.some(survives)) createHomeTab(all[0]);
+  for (const state of all) {
     for (const tab of [...state.tabs]) {
-      if (tab.locked || !tab.terminal) continue;
-      // The last tab closing would close the window: keep the window.
-      if (state.tabs.length === 1) break;
-      closeTab(state, tab.id, { keepSession: true });
+      if (!tab.locked && tab.terminal) closeTab(state, tab.id, { keepSession: true });
     }
   }
   dismissedSessions.clear(); // ids of the lost server mean nothing to the new one
+}
+
+/** The pinned landing page every app window set starts with. */
+function createHomeTab(state) {
+  const firstRoot = require('./lib/project-roots').resolveProjectRoots(readSettings(), process.env)[0];
+  return createTab(state, BASE_URL, firstRoot.label, true, false, false, true);
 }
 
 function onControlReady(sessions, controller, restoring = 0) {
@@ -686,9 +702,9 @@ function onControlReady(sessions, controller, restoring = 0) {
   if (sessions.length > 0) {
     // Reconnect to sessions (post-restart locally, or all sessions in remote mode)
     for (const session of sessions) {
-      const name = session.cwd ? path.basename(session.cwd) : `Session ${session.id}`;
+      const name = session.title || (session.cwd ? path.basename(session.cwd) : `Session ${session.id}`);
       const cwdParam = session.cwd ? `&cwd=${encodeURIComponent(session.cwd)}` : '';
-      createTab(state, `${BASE_URL}/?sessionId=${session.id}${cwdParam}`, name, false, true, false, false, {
+      createTab(state, `${BASE_URL}/?sessionId=${session.id}${cwdParam}`, name, !!session.pinned, true, !!session.muted, false, {
         agent: session.agentId || null,
         sessionId: session.id,
       });
@@ -738,9 +754,9 @@ async function reconcileTabs(sessions) {
   }
   for (const session of sessions) {
     if (seen.has(session.id) || dismissedSessions.has(session.id)) continue;
-    const name = session.cwd ? path.basename(session.cwd) : `Session ${session.id}`;
+    const name = session.title || (session.cwd ? path.basename(session.cwd) : `Session ${session.id}`);
     const cwdParam = session.cwd ? `&cwd=${encodeURIComponent(session.cwd)}` : '';
-    createTab(state, `${BASE_URL}/?sessionId=${session.id}${cwdParam}`, name, false, true, false, false, {
+    createTab(state, `${BASE_URL}/?sessionId=${session.id}${cwdParam}`, name, !!session.pinned, true, !!session.muted, false, {
       agent: session.agentId || null,
       sessionId: session.id,
     });
@@ -762,10 +778,10 @@ function adoptSessions(sessions) {
     for (const tab of st.tabs) if (tab.sessionId != null) shown.add(tab.sessionId);
   }
   for (const session of sessionsToAdopt(sessions, { instance: INSTANCE_ID, shown, dismissed: dismissedSessions })) {
-    const name = session.cwd ? path.basename(session.cwd) : `Session ${session.id}`;
+    const name = session.title || (session.cwd ? path.basename(session.cwd) : `Session ${session.id}`);
     const cwdParam = session.cwd ? `&cwd=${encodeURIComponent(session.cwd)}` : '';
     controlLog(`[control] mirroring session ${session.id} opened elsewhere`);
-    createTab(state, `${BASE_URL}/?sessionId=${session.id}${cwdParam}`, name, false, true, false, false, {
+    createTab(state, `${BASE_URL}/?sessionId=${session.id}${cwdParam}`, name, !!session.pinned, true, !!session.muted, false, {
       agent: session.agentId || null,
       sessionId: session.id,
     });
@@ -1457,8 +1473,9 @@ async function reportTabLayout() {
       if (tab.locked) continue;
       const position = order++;
       const wc = tab.view.webContents;
-      if (tab.sessionId == null && !wc.isDestroyed()) {
-        // A tab this app opened learns its session id from its page.
+      if (!wc.isDestroyed()) {
+        // The page knows which session it shows; ask every time, since a
+        // page that reloaded may have a different one than it had.
         try {
           const sid = await wc.executeJavaScript('window._sessionId');
           if (Number.isInteger(sid)) tab.sessionId = sid;
@@ -2150,8 +2167,7 @@ app.whenReady().then(async () => {
 
   createGhostWindow();
   const state = createWindow({ ...savedWindowBounds(), show: false });
-  const firstRoot = require('./lib/project-roots').resolveProjectRoots(readSettings(), process.env)[0];
-  createTab(state, BASE_URL, firstRoot.label, true, false, false, true);
+  createHomeTab(state);
 
   // Show window once tab bar is painted (local file, near-instant)
   state.tabBarView.webContents.once('did-finish-load', () => {

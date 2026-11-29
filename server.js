@@ -322,7 +322,7 @@ if (CAN_LAUNCH_APP) capabilities.push('relaunch-window', 'apply-update');
 
 // ── Reopening a window that died (lib/app-recovery.js) ──
 const relaunchLimit = appRecovery.createRateLimit();
-let relaunchTimer = null;
+let lastAppStart = 0; // two windows dying together need one reopen, not two
 let shuttingDown = false; // Windows is going down, or the server is restarting itself
 
 function localAppConnected() {
@@ -333,6 +333,7 @@ function startApp(reason, extraArgs = []) {
   const spec = appRecovery.appLaunchSpec({ appDir: __dirname, extraArgs });
   try {
     require('child_process').spawn(spec.command, spec.args, spec.options).unref();
+    lastAppStart = Date.now();
     recoveryLog.record('app-started', reason);
     return true;
   } catch (err) {
@@ -343,9 +344,11 @@ function startApp(reason, extraArgs = []) {
 
 /** A local window's connection closed: reopen the window if it died. */
 function windowLost(ws) {
-  if (!CAN_LAUNCH_APP || !Number.isInteger(ws._appPid) || relaunchTimer) return;
-  relaunchTimer = setTimeout(() => {
-    relaunchTimer = null;
+  // Each lost window is looked at by itself: one that left on purpose must
+  // not hide another that crashes a moment later.
+  if (!CAN_LAUNCH_APP || !Number.isInteger(ws._appPid)) return;
+  setTimeout(() => {
+    if (Date.now() - lastAppStart < appRecovery.RELAUNCH_DELAY_MS * 2) return; // a reopen is already under way
     const blocker = appRecovery.relaunchBlocker({
       leaving: ws._leaving, pid: ws._appPid, localAppConnected: localAppConnected(),
       sessions: ptyManager.sessions.size, shuttingDown,
@@ -359,8 +362,7 @@ function windowLost(ws) {
       return;
     }
     startApp(`the window (pid ${ws._appPid}) died with ${ptyManager.sessions.size} session(s) running`);
-  }, appRecovery.RELAUNCH_DELAY_MS);
-  relaunchTimer.unref();
+  }, appRecovery.RELAUNCH_DELAY_MS).unref();
 }
 
 // ── Restarting for an installed update (lib/update-restart.js) ──
@@ -368,6 +370,8 @@ let lastInputAt = 0; // when somebody last typed into any tab
 const lastOutputAt = new Map(); // sessionId → when its terminal last produced output
 let updateAttempted = null; // a version this process already tried to restart for
 let updateBlocker; // last reason logged, so the log says each reason once
+let restartingForUpdate = false;
+const RESTARTING_ERROR = 'ai-tabs is restarting for an update: try again in a moment';
 const APP_EXIT_WAIT_MS = 8000; // for the windows to close before the server goes
 const APP_EXIT_POLL_MS = 200;
 
@@ -416,6 +420,7 @@ function checkForInstalledUpdate() {
 function restartForUpdate(version) {
   updateAttempted = version;
   shuttingDown = true;
+  restartingForUpdate = true; // from here no tab is opened and nothing is typed: all of it would be lost
   tabStore.freeze({ planned: true });
   recoveryLog.record('update-restart', `restarting ai-tabs ${APP_VERSION} for installed version ${version} with ${ptyManager.sessions.size} tab(s) to bring back`);
   const appPids = [];
@@ -453,7 +458,9 @@ const agentState = createAgentState({
 const firstPrompts = new Map();
 // From the agent saying it started to its prompt taking input.
 const AGENT_SETTLE_MS = Number(process.env.AI_TABS_AGENT_SETTLE_MS || 1500);
-const AGENT_SILENT_START_MS = 20000; // an agent with no hooks never says so: type after this
+// An agent that never says so (it failed to start, or has no hooks) gets no
+// prompt: by then the tab may be back at a shell, which would run the text.
+const PROMPT_GIVE_UP_MS = 2 * 60 * 1000;
 const PROMPT_SUBMIT_DELAY_MS = 400; // a fast Enter is read as part of a paste
 const MAX_PROMPT_LENGTH = 2000;
 // What the Enter key sends. A line feed runs a typed command in bash but only
@@ -1031,6 +1038,7 @@ app.post('/api/sessions/:id/input', (req, res) => {
   const { data } = req.body || {};
   if (!data) return res.status(400).json({ error: 'Missing data field' });
   if (!ptyManager.sessions.has(id)) return res.status(404).json({ error: 'Session not found' });
+  if (restartingForUpdate) return res.status(503).json({ error: RESTARTING_ERROR });
   // Local automation (orchestrators, hooks) types regardless of who drives.
   // A remote caller carries no identity, so it may only type into a tab
   // nobody drives.
@@ -1105,6 +1113,7 @@ function parseLaunchRequest(agentId, { resume, prompt }) {
  * @returns {{ requestId: string } | { status: number, error: string }}
  */
 function openTab({ cwd, command, title, background, claude, agent, resume, prompt, muted, pinned, windowId, sessionId: callerSessionId } = {}) {
+  if (restartingForUpdate) return { status: 503, error: RESTARTING_ERROR };
 
   // Resolve windowId: prefer the session's current window (tracks tab moves)
   let resolvedWindowId = windowId;
@@ -1405,10 +1414,16 @@ function getLastLine(sessionId) {
 }
 
 function sessionListForControl() {
-  return ptyManager.listSessions().map(s => ({
-    id: s.id, cwd: s.cwd, windowId: sessionWindows.get(s.id) || null,
-    agentId: s.agentId, instance: sessionInstances.get(s.id) || null,
-  }));
+  return ptyManager.listSessions().map(s => {
+    const saved = tabStore.get(s.id);
+    return {
+      id: s.id, cwd: s.cwd, windowId: sessionWindows.get(s.id) || null,
+      agentId: s.agentId, instance: sessionInstances.get(s.id) || null,
+      // How its tab last looked, so an app picking the session up (after its
+      // window was reopened) shows it the same way.
+      title: saved ? saved.title : null, pinned: !!(saved && saved.pinned), muted: !!(saved && saved.muted),
+    };
+  });
 }
 
 // Hand control to ws: revoke the previous holder (if any), grant the new one.
@@ -1438,10 +1453,17 @@ function createSession(msg, ws) {
   if (msg.cwd && !isExistingDir(msg.cwd)) {
     return fail(`Folder not found: ${msg.cwd}`);
   }
+  if (restartingForUpdate) return fail(RESTARTING_ERROR);
   const nextId = ptyManager.nextId;
   // Only an open-tab request may auto-type a command, and only once.
   const command = takeRequestCommand(msg.requestId);
   const launch = takeRequestLaunch(msg.requestId);
+  // Checked here as well as when the tab was asked for: two requests for one
+  // agent session can both be on their way, and two agents on one session
+  // would write the same transcript.
+  if (launch && launch.resume && sessionRunning(launch.resume) !== null) {
+    return fail('That agent session is already open in another tab');
+  }
   // Orchestrators may re-export CC_TABS_SESSION_ID (some put a
   // UUID there), so hooks route by AI_TABS_TAB_ID, which only we set.
   const extraEnv = { CC_TABS_SESSION_ID: String(nextId), [commandLaunch.TAB_ID_ENV]: String(nextId) };
@@ -1581,8 +1603,9 @@ function createSession(msg, ws) {
         + statuslineHookArgs(launchAgent) + '\n');
       setTimeout(() => ptyManager.write(id, cmd.replace(/\n$/, ENTER)), 600);
       if (launch && launch.prompt) {
-        firstPrompts.set(id, { prompt: launch.prompt, timer: null });
-        sayFirstPrompt(id, AGENT_SILENT_START_MS);
+        const giveUp = setTimeout(() => firstPrompts.delete(id), PROMPT_GIVE_UP_MS);
+        giveUp.unref();
+        firstPrompts.set(id, { prompt: launch.prompt, timer: giveUp });
       }
       if (msg.cwd) projectAgents.recordIfUnset(msg.cwd, launchAgent.id);
     }
@@ -1756,7 +1779,7 @@ wss.on('connection', (ws, req) => {
       case 'attach': {
         // Mobile/remote client attaching to an existing session
         const targetId = parseInt(msg.sessionId);
-        const otherServer = typeof msg.boot === 'string' && msg.boot !== BOOT_ID;
+        const otherServer = typeof msg.boot === 'string' && msg.boot && msg.boot !== BOOT_ID;
         if (otherServer || !ptyManager.sessions.has(targetId)) {
           ws.send(JSON.stringify({ type: 'error', message: 'Session not found' }));
           break;
@@ -1810,6 +1833,7 @@ wss.on('connection', (ws, req) => {
 
       case 'data': {
         if (sessionId == null) break;
+        if (restartingForUpdate) break;
         if (tabOwners.drive(sessionId, ws._client)) {
           lastInputAt = Date.now();
           ptyManager.write(sessionId, msg.data);

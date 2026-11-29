@@ -1355,7 +1355,17 @@
           document.title = projectName;
         }
 
-        let serverBoot = null; // the server process this tab's session lives in
+        // The server process this tab's session lives in.
+        let serverBoot = params.get('boot') || null;
+
+        // Once the tab has a session, its address names it: a reload then
+        // reattaches instead of starting a second session beside a first
+        // one nobody can see any more.
+        function rememberSession() {
+          const kept = new URLSearchParams({ sessionId: String(sessionId), cwd });
+          if (serverBoot) kept.set('boot', serverBoot);
+          try { history.replaceState(null, '', `${location.pathname}?${kept}${location.hash}`); } catch {}
+        }
 
         function wireWebSocket(sock, isReconnect) {
           window.__aiTabsWs = sock;
@@ -1411,6 +1421,7 @@
                 serverBoot = msg.boot || null;
                 sessionId = msg.sessionId;
                 window._sessionId = sessionId;
+                rememberSession();
                 reconnectAttempt = 0;
                 if (inlineMarks) inlineMarks.attach(sessionId);
                 break;
@@ -1418,6 +1429,7 @@
                 serverBoot = msg.boot || null;
                 sessionId = msg.sessionId;
                 window._sessionId = sessionId;
+                rememberSession();
                 reconnectAttempt = 0;
                 term.reset();
                 if (msg.scrollback) {
