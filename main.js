@@ -499,6 +499,16 @@ function connectControlWs() {
         reportTabLayoutSoon(); // a tab of ours may just have got its session
         break;
 
+      case 'restart-app':
+        // The server is restarting the whole app for an installed update and
+        // starts the new window itself: just go, without the quit that would
+        // tell it to shut down.
+        controlLog('[control] restart-app: closing for an installed update');
+        crashLog.record('update-restart', 'closing for an installed update; the server reopens the window');
+        restarting = true;
+        app.quit();
+        break;
+
       case 'release-ack':
         if (pendingReleaseAck) { const f = pendingReleaseAck; pendingReleaseAck = null; f(); }
         break;

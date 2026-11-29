@@ -35,6 +35,7 @@ const { createRetention, retentionMs, SWEEP_MS } = require('./lib/session-retent
 const { createAgentState } = require('./lib/agent-state');
 const { createTabStore } = require('./lib/tab-store');
 const appRecovery = require('./lib/app-recovery');
+const updateRestart = require('./lib/update-restart');
 const { createCrashLog } = require('./lib/crash-log');
 
 const crypto = require('crypto');
@@ -317,7 +318,7 @@ const recoveryLog = createCrashLog({
 // A name is listed only when the ability is live in this process.
 const CAN_LAUNCH_APP = appRecovery.canLaunchApp() && !HEADLESS;
 const capabilities = [];
-if (CAN_LAUNCH_APP) capabilities.push('relaunch-window');
+if (CAN_LAUNCH_APP) capabilities.push('relaunch-window', 'apply-update');
 
 // ── Reopening a window that died (lib/app-recovery.js) ──
 const relaunchLimit = appRecovery.createRateLimit();
@@ -360,6 +361,82 @@ function windowLost(ws) {
     startApp(`the window (pid ${ws._appPid}) died with ${ptyManager.sessions.size} session(s) running`);
   }, appRecovery.RELAUNCH_DELAY_MS);
   relaunchTimer.unref();
+}
+
+// ── Restarting for an installed update (lib/update-restart.js) ──
+let lastInputAt = 0; // when somebody last typed into any tab
+const lastOutputAt = new Map(); // sessionId → when its terminal last produced output
+let updateAttempted = null; // a version this process already tried to restart for
+let updateBlocker; // last reason logged, so the log says each reason once
+const APP_EXIT_WAIT_MS = 8000; // for the windows to close before the server goes
+const APP_EXIT_POLL_MS = 200;
+
+function versionOnDisk() {
+  const file = path.join(__dirname, 'package.json');
+  try {
+    return {
+      onDisk: JSON.parse(fs.readFileSync(file, 'utf8')).version || null,
+      packageAgeMs: Date.now() - fs.statSync(file).mtimeMs,
+    };
+  } catch {
+    return { onDisk: null, packageAgeMs: 0 }; // mid-write: look again next time
+  }
+}
+
+function checkForInstalledUpdate() {
+  if (!CAN_LAUNCH_APP || shuttingDown) return;
+  const sessions = ptyManager.listSessions().map((s) => {
+    const agent = agentState.get(s.id);
+    const saved = tabStore.get(s.id);
+    const agentId = saved ? saved.agentId : s.agentId;
+    return {
+      id: s.id,
+      resumable: !!(agent && agentId && agents.resumeArgs(agentId, agent.agentSessionId)),
+      state: agent ? agent.state : null,
+      since: agent ? agent.since : Date.now(),
+      lastOutputAt: lastOutputAt.get(s.id) || 0,
+    };
+  });
+  const { pending, blocker } = updateRestart.updateDecision({
+    running: APP_VERSION, ...versionOnDisk(), attempted: updateAttempted, sessions, lastInputAt, now: Date.now(),
+  });
+  if (!pending) { updateBlocker = undefined; return; }
+  if (blocker !== updateBlocker) {
+    updateBlocker = blocker;
+    recoveryLog.record('update-pending', blocker ? `waiting: ${blocker}` : 'every tab can be brought back: restarting');
+  }
+  if (!blocker) restartForUpdate(versionOnDisk().onDisk);
+}
+
+/**
+ * Restart the whole app onto the version on disk: close the windows, end the
+ * sessions (the saved tab list is frozen first, so every one is reopened and
+ * resumed), then start the app again, which starts the new server.
+ */
+function restartForUpdate(version) {
+  updateAttempted = version;
+  shuttingDown = true;
+  tabStore.freeze({ planned: true });
+  recoveryLog.record('update-restart', `restarting ai-tabs ${APP_VERSION} for installed version ${version} with ${ptyManager.sessions.size} tab(s) to bring back`);
+  const appPids = [];
+  for (const client of controlClients) {
+    if (client.readyState !== 1 || !Number.isInteger(client._appPid)) continue;
+    client._leaving = 'update';
+    appPids.push(client._appPid);
+    client.send(JSON.stringify({ type: 'restart-app' }));
+  }
+  const deadline = Date.now() + APP_EXIT_WAIT_MS;
+  const finish = () => {
+    if (appPids.some(appRecovery.pidAlive) && Date.now() < deadline) return setTimeout(finish, APP_EXIT_POLL_MS);
+    ptyManager.killAll();
+    for (const client of wss.clients) client.terminate();
+    server.close(() => {
+      startApp(`restart for installed version ${version}`);
+      setTimeout(() => process.exit(0), 300);
+    });
+    server.closeAllConnections();
+  };
+  finish();
 }
 
 // The saved tab list: what to reopen when the sessions are gone (lib/tab-store.js).
@@ -1403,6 +1480,7 @@ function createSession(msg, ws) {
     created = ptyManager.create(
     msg.cwd || null,
     (data) => {
+      lastOutputAt.set(id, Date.now());
       broadcastToSession(id, { type: 'data', data });
     },
     (exitCode) => {
@@ -1410,6 +1488,7 @@ function createSession(msg, ws) {
       sessionWindows.delete(id);
       sessionInstances.delete(id);
       tabStore.ended(id);
+      lastOutputAt.delete(id);
       agentState.forget(id);
       const unsaid = firstPrompts.get(id);
       if (unsaid) { clearTimeout(unsaid.timer); firstPrompts.delete(id); }
@@ -1732,6 +1811,7 @@ wss.on('connection', (ws, req) => {
       case 'data': {
         if (sessionId == null) break;
         if (tabOwners.drive(sessionId, ws._client)) {
+          lastInputAt = Date.now();
           ptyManager.write(sessionId, msg.data);
         } else {
           ws.send(JSON.stringify({ ...ownerMessage(sessionId), blocked: true }));
@@ -1910,6 +1990,7 @@ if (require.main === module) {
       recoveryLog.record('restore-planned', `${pending.length} saved tab(s) to reopen${planned ? ' after a planned restart' : ''}`);
     }
     capabilities.push('restore-tabs');
+    setInterval(checkForInstalledUpdate, updateRestart.CHECK_MS).unref();
     if (HEADLESS) restorePendingTabs();
   }).catch((err) => {
     console.error('Failed to start server:', err);
