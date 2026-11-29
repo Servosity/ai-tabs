@@ -106,6 +106,28 @@ if (debugLog._enabled) {
   }, 10000);
 }
 
+// ── Crash trace ── local minidumps, lost child processes, uncaught errors and
+// a marker that shows on the next start when this run ended without quitting.
+const { createCrashLog, watchElectron } = require('./lib/crash-log');
+const crashLog = createCrashLog({
+  file: path.join(__dirname, 'data', 'crash.log'),
+  runsDir: path.join(__dirname, 'data', 'runs'),
+});
+watchElectron(crashLog, require('electron'), {
+  info: {
+    // Not app.getVersion(): the branded exe starts through a shim app with no
+    // version of its own, so that reports Electron's.
+    version: require('./package.json').version,
+    electron: process.versions.electron,
+    target: WINDOW_STATE_KEY,
+  },
+  state: () => {
+    let tabs = 0;
+    for (const state of windows.values()) tabs += state.tabs.length;
+    return { windows: windows.size, tabs };
+  },
+});
+
 // Multiple instances (local or remote) are allowed to run side by side and
 // all stay usable: each shows every session (sessions-changed → adoptSessions)
 // and who types into a tab is decided per tab by the server. The controller
@@ -817,6 +839,10 @@ function createWindow(opts = {}) {
       });
     });
   });
+
+  // Windows is logging off or shutting down: the app is ended without a quit,
+  // which is not a crash. (BrowserWindows get this in lib/crash-log.)
+  win.on('session-end', () => crashLog.endRun());
 
   win.on('closed', () => {
     // Kill sessions belonging to this window unless we're restarting (they survive),
