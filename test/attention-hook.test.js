@@ -119,9 +119,11 @@ test('unknown and malformed payloads never signal attention', () => {
 
 // ── The generated hook configuration ─────────────────────────────────────────
 
-test('the hook config subscribes to attention events only, never SubagentStop', () => {
+test('the hook config subscribes to attention and lifecycle events, never SubagentStop', () => {
   const hooks = buildAttentionHooks('C:\\ai-tabs\\scripts\\attention-forward.js');
-  assert.deepEqual(Object.keys(hooks).sort(), ['Notification', 'PreToolUse', 'Stop']);
+  assert.deepEqual(Object.keys(hooks).sort(), ['Notification', 'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit']);
+  assert.equal(shouldSignalAttention({ hook_event_name: 'SessionStart' }), false);
+  assert.equal(shouldSignalAttention({ hook_event_name: 'UserPromptSubmit' }), false);
   assert.ok(!('SubagentStop' in hooks));
   assert.ok(!('PostToolUse' in hooks));
 
@@ -280,7 +282,7 @@ test('the injected settings file carries the statusline, attention and media hoo
     const file = ensureHookSettingsFile(dir);
     const written = JSON.parse(fs.readFileSync(file, 'utf8'));
     assert.ok(written.statusLine, 'statusline wiring must survive');
-    assert.deepEqual(Object.keys(written.hooks).sort(), ['Notification', 'PostToolUse', 'PreToolUse', 'Stop']);
+    assert.deepEqual(Object.keys(written.hooks).sort(), ['Notification', 'PostToolUse', 'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit']);
     // PostToolUse belongs to the media panel only — it must point at its own
     // forwarder, never at the attention one (which would flash tabs per tool call).
     for (const group of written.hooks.PostToolUse) {

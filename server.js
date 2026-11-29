@@ -32,6 +32,7 @@ const { PushNotifier } = require('./lib/push-notifier');
 const { StatuslineManager, ensureHookSettingsFile } = require('./lib/statusline');
 const projectRootsLib = require('./lib/project-roots');
 const { createRetention, retentionMs, SWEEP_MS } = require('./lib/session-retention');
+const { createAgentState } = require('./lib/agent-state');
 
 const crypto = require('crypto');
 
@@ -186,8 +187,10 @@ function readSettings() {
 }
 
 // ── Pending request tracking (open-tab API → session lifecycle) ──
-// requestId → { sessionId, createdAt, claimedBy, claimedWindowId, command }
+// requestId → { sessionId, createdAt, claimedBy, claimedWindowId, command, launch }
 // The command stays here, never in the tab URL, so a link can't carry one.
+// So does launch ({ resume, prompt }): the agent session to pick up and the
+// first thing to say to it.
 const pendingRequests = new Map();
 
 // ── Session-to-window mapping (updated when tabs move between windows) ──
@@ -199,6 +202,15 @@ function isExistingDir(dir) {
   } catch {
     return false;
   }
+}
+
+/** What an open-tab request asked the agent launch to do, handed out once. */
+function takeRequestLaunch(requestId) {
+  const entry = typeof requestId === 'string' ? pendingRequests.get(requestId) : null;
+  if (!entry || !entry.launch) return null;
+  const { launch } = entry;
+  entry.launch = null;
+  return launch;
 }
 
 /** The command an open-tab request asked for, handed out once. */
@@ -283,6 +295,33 @@ function statuslineHookArgs(agent) {
   } catch {
     return '';
   }
+}
+
+// What the agent in each tab is doing, from its hooks (lib/agent-state.js).
+const agentState = createAgentState();
+
+// A first prompt an open-tab request asked for, typed once the agent is up:
+// sessionId → { prompt, timer }. Typed into the agent, not put on its command
+// line, so no shell ever sees the text.
+const firstPrompts = new Map();
+// From the agent saying it started to its prompt taking input.
+const AGENT_SETTLE_MS = Number(process.env.AI_TABS_AGENT_SETTLE_MS || 1500);
+const AGENT_SILENT_START_MS = 20000; // an agent with no hooks never says so: type after this
+const PROMPT_SUBMIT_DELAY_MS = 400; // a fast Enter is read as part of a paste
+const MAX_PROMPT_LENGTH = 2000;
+const PROMPT_FORBIDDEN_RE = /[\r\n\x00-\x08\x0b-\x1f\x7f]/; // one line, no control characters
+
+function sayFirstPrompt(sessionId, delayMs) {
+  const pending = firstPrompts.get(sessionId);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pending.timer = setTimeout(() => {
+    firstPrompts.delete(sessionId);
+    if (!ptyManager.sessions.has(sessionId)) return;
+    ptyManager.write(sessionId, pending.prompt);
+    setTimeout(() => ptyManager.write(sessionId, '\r'), PROMPT_SUBMIT_DELAY_MS).unref();
+  }, delayMs);
+  pending.timer.unref();
 }
 
 // Sessions nobody is looking at, and when they may be ended (lib/session-retention.js).
@@ -435,6 +474,9 @@ app.use('/api', createNotificationRouter(broadcastAll, pushNotifier));
 app.use('/api', createAttentionRouter({
   isLive: (id) => ptyManager.sessions.has(id),
   signal: (id, reason) => broadcastToSession(id, { type: 'idle', sessionId: id, reason: reason || null }),
+  onEvent: (id, payload) => {
+    if (agentState.applyHook(id, payload).started) sayFirstPrompt(id, AGENT_SETTLE_MS);
+  },
 }));
 
 // Media hooks + image serving (see lib/media/router.js). Mounted before the
@@ -464,6 +506,10 @@ app.post('/api/debug-log', (req, res) => {
 app.post('/api/statusline-hook', (req, res) => {
   const body = req.body || {};
   const matched = statusline.applyHook(body.tabSessionId, body);
+  // Only a payload addressed to its tab names that tab's session; the cwd
+  // fallback can pick the wrong one of two tabs in a folder.
+  const addressed = commandLaunch.parseTabSessionId(body.tabSessionId);
+  if (addressed !== null && addressed === matched) agentState.noteSessionId(matched, body.session_id);
   // The same payload names the transcript; the media backfill tails it.
   if (matched != null) media.setTranscript(matched, body.transcript_path);
   res.json({ ok: true, matched });
@@ -815,9 +861,33 @@ function buildOpenTabMessage({
   };
 }
 
-// API: open a new tab (used by orchestrators to spawn agent sessions)
-app.post('/api/open-tab', (req, res) => {
-  const { cwd, command, title, background, claude, agent, muted, pinned, windowId, sessionId: callerSessionId } = req.body || {};
+/**
+ * The agent launch an open-tab body asks for beyond the agent itself:
+ * { resume, prompt }, null when it asks for neither, or { error }.
+ * Checked here, before anything is opened: a bad id must not cost a tab.
+ */
+function parseLaunchRequest(agentId, { resume, prompt }) {
+  if (resume == null && prompt == null) return null;
+  if (!agentId || !agents.getAgent(agentId)) {
+    return { error: 'resume and prompt need a known agent' };
+  }
+  if (resume != null && !agents.resumeArgs(agentId, resume)) {
+    return { error: `'${agentId}' cannot resume that session id` };
+  }
+  const badPrompt = prompt != null && (typeof prompt !== 'string' || !prompt.trim()
+    || prompt.length > MAX_PROMPT_LENGTH || PROMPT_FORBIDDEN_RE.test(prompt));
+  if (badPrompt) {
+    return { error: `prompt must be one line of at most ${MAX_PROMPT_LENGTH} characters` };
+  }
+  return { resume: resume ?? null, prompt: prompt != null ? prompt.trim() : null };
+}
+
+/**
+ * Open a tab: the body of POST /api/open-tab, callable from inside the
+ * server too (restoring saved tabs).
+ * @returns {{ requestId: string } | { status: number, error: string }}
+ */
+function openTab({ cwd, command, title, background, claude, agent, resume, prompt, muted, pinned, windowId, sessionId: callerSessionId } = {}) {
 
   // Resolve windowId: prefer the session's current window (tracks tab moves)
   let resolvedWindowId = windowId;
@@ -827,10 +897,22 @@ app.post('/api/open-tab', (req, res) => {
   }
   serverDebugLog(`[open-tab] callerSid=${callerSessionId} windowId=${windowId} resolved=${resolvedWindowId} background=${background} map=${JSON.stringify([...sessionWindows])}`);
 
+  let agentId = null;
+  if (typeof agent === 'string' && agent) {
+    agentId = agent;
+  } else if (agent === true || claude) {
+    // Caller wants "the project's agent" — resolve owner, then default
+    agentId = projectAgents.getAgentFor(cwd) || readSettings().defaultAgent || 'claude';
+  }
+  const launch = parseLaunchRequest(agentId, { resume, prompt });
+  if (launch && launch.error) return { status: 400, error: launch.error };
+  if (launch && command) return { status: 400, error: 'command replaces the agent launch: it cannot be combined with resume or prompt' };
+
   const requestId = crypto.randomUUID();
   pendingRequests.set(requestId, {
     sessionId: null, createdAt: Date.now(), claimedBy: null, claimedWindowId: null,
     command: typeof command === 'string' && command ? command : null,
+    launch,
   });
 
   // Prune stale entries (>2 hours old with no live session)
@@ -841,13 +923,6 @@ app.post('/api/open-tab', (req, res) => {
     }
   }
 
-  let agentId = null;
-  if (typeof agent === 'string' && agent) {
-    agentId = agent;
-  } else if (agent === true || claude) {
-    // Caller wants "the project's agent" — resolve owner, then default
-    agentId = projectAgents.getAgentFor(cwd) || readSettings().defaultAgent || 'claude';
-  }
   // Send to exactly one control client: the owner of the addressed window,
   // else the controller, else a sole client. That client must open it
   // (assigned) and ack; the ack is what /status reports as claimed.
@@ -871,7 +946,7 @@ app.post('/api/open-tab', (req, res) => {
       dispatched = true;
     } catch (err) {
       pendingRequests.delete(requestId);
-      return res.status(500).json({ error: err.message });
+      return { status: 500, error: err.message };
     }
   }
 
@@ -881,7 +956,7 @@ app.post('/api/open-tab', (req, res) => {
     const made = createSession({ cwd, requestId, launchAgent: agentId || undefined }, null);
     if (made.error) {
       pendingRequests.delete(requestId);
-      return res.status(500).json({ error: made.error });
+      return { status: 500, error: made.error };
     }
     pendingRequests.get(requestId).claimedBy = 'server';
     dispatched = true;
@@ -893,10 +968,19 @@ app.post('/api/open-tab', (req, res) => {
     const error = controlClients.size > 0
       ? 'No control client can take the tab (no controller and several clients connected)'
       : 'No Electron control client connected';
-    return res.status(503).json({ error });
+    return { status: 503, error };
   }
 
-  res.json({ requestId });
+  return { requestId };
+}
+
+// API: open a new tab (used by orchestrators to spawn agent sessions).
+// `agent` with `resume` (that agent's own session id) reopens an earlier
+// session as a normal agent tab; `prompt` is said to the agent once it is up.
+app.post('/api/open-tab', (req, res) => {
+  const result = openTab(req.body || {});
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  res.json(result);
 });
 
 // API: poll request status (session alive/dead)
@@ -1136,9 +1220,16 @@ function createSession(msg, ws) {
     if (ws) ws.send(JSON.stringify({ type: 'error', message }));
     return { error: message };
   };
+  // A bad cwd makes node-pty throw synchronously, and an uncaught throw
+  // here takes down the server and every live session with it. Checked
+  // first, so a request that fails here keeps its command for a retry.
+  if (msg.cwd && !isExistingDir(msg.cwd)) {
+    return fail(`Folder not found: ${msg.cwd}`);
+  }
   const nextId = ptyManager.nextId;
   // Only an open-tab request may auto-type a command, and only once.
   const command = takeRequestCommand(msg.requestId);
+  const launch = takeRequestLaunch(msg.requestId);
   // Orchestrators may re-export CC_TABS_SESSION_ID (some put a
   // UUID there), so hooks route by AI_TABS_TAB_ID, which only we set.
   const extraEnv = { CC_TABS_SESSION_ID: String(nextId), [commandLaunch.TAB_ID_ENV]: String(nextId) };
@@ -1153,6 +1244,8 @@ function createSession(msg, ws) {
       || agents.getAgent(readSettings().defaultAgent)
       || agents.getAgent('claude');
     if (!agents.getAgent(requestedId)) {
+      // Another agent cannot pick up this one's session.
+      if (launch && launch.resume) return fail(`Unknown agent '${requestedId}': nothing to resume`);
       console.warn(`[agents] Unknown agent '${requestedId}' — falling back to '${launchAgent.id}'`);
     }
     // Base env plus any enabled launch options (Settings default,
@@ -1170,11 +1263,6 @@ function createSession(msg, ws) {
     : null;
   const detectionAgent = launchAgent || commandAgent;
 
-  // A bad cwd makes node-pty throw synchronously, and an uncaught throw
-  // here takes down the server and every live session with it.
-  if (msg.cwd && !isExistingDir(msg.cwd)) {
-    return fail(`Folder not found: ${msg.cwd}`);
-  }
   let created;
   try {
     created = ptyManager.create(
@@ -1186,6 +1274,9 @@ function createSession(msg, ws) {
       broadcastToSession(id, { type: 'exit', exitCode });
       sessionWindows.delete(id);
       sessionInstances.delete(id);
+      agentState.forget(id);
+      const unsaid = firstPrompts.get(id);
+      if (unsaid) { clearTimeout(unsaid.timer); firstPrompts.delete(id); }
       closingSessions.delete(id);
       tabOwners.forget(id);
       notifySessionsChanged();
@@ -1260,8 +1351,13 @@ function createSession(msg, ws) {
         msg.agentArgs || msg.claudeArgs,
         msg.agentBypass === true,
         permissionProfileId
-      ).replace(/\n$/, statuslineHookArgs(launchAgent) + '\n');
+      ).replace(/\n$/, (launch && launch.resume ? ` ${agents.resumeArgs(launchAgent.id, launch.resume)}` : '')
+        + statuslineHookArgs(launchAgent) + '\n');
       setTimeout(() => ptyManager.write(id, cmd), 600);
+      if (launch && launch.prompt) {
+        firstPrompts.set(id, { prompt: launch.prompt, timer: null });
+        sayFirstPrompt(id, AGENT_SILENT_START_MS);
+      }
       if (msg.cwd) projectAgents.recordIfUnset(msg.cwd, launchAgent.id);
     }
   }

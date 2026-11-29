@@ -198,6 +198,21 @@ test('corrupt agents.json is ignored, built-ins still work', () => {
   agents.refresh();
 });
 
+test('resume arguments exist only for an agent that can resume and an id in its own format', () => {
+  const id = '3e4f1a2b-0000-4000-8000-123456789abc';
+  assert.strictEqual(agents.resumeArgs('claude', id), `--resume ${id}`);
+  for (const bad of [`${id}; rm -rf ~`, `${id} --dangerously-skip-permissions`, 'latest', '', null, 42]) {
+    assert.strictEqual(agents.resumeArgs('claude', bad), null);
+  }
+  assert.strictEqual(agents.resumeArgs('codex', id), null);
+  assert.strictEqual(agents.resumeArgs('nope', id), null);
+});
+
+test('arguments that are not text are dropped, not a crash', () => {
+  assert.strictEqual(agents.sanitizeArgs('claude', { split: 1 }), '');
+  assert.strictEqual(agents.resolveLaunchArgs('claude', ['--verbose']), '');
+});
+
 test('Claude uses explicit notifications instead of quiescence', () => {
   assert.deepStrictEqual(agents.getAgent('claude').detection, {
     oscNotificationCodes: ['2'],
