@@ -31,6 +31,7 @@ const { apiNotFound, apiErrorHandler } = require('./lib/api-errors');
 const { PushNotifier } = require('./lib/push-notifier');
 const { StatuslineManager, ensureHookSettingsFile } = require('./lib/statusline');
 const projectRootsLib = require('./lib/project-roots');
+const { createRetention, retentionMs, SWEEP_MS } = require('./lib/session-retention');
 
 const crypto = require('crypto');
 
@@ -78,12 +79,10 @@ function isDebugEnabled() {
   return false;
 }
 
-const ORPHAN_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes before killing orphaned sessions
-
 // Headless host (AI_TABS_HEADLESS=1): the server runs on a machine nobody sits
 // at, and agents are opened by an orchestrator whether or not a UI is connected.
 // Two things change: /api/open-tab starts the session itself when no control
-// client can take it, and a session with no viewer is NOT an orphan - it lives
+// client can take it, and a session with no viewer is never reaped - it lives
 // until its process exits or it is closed through the API. A UI that connects
 // later finds it in the session list and attaches.
 const HEADLESS = process.env.AI_TABS_HEADLESS === '1';
@@ -286,8 +285,8 @@ function statuslineHookArgs(agent) {
   }
 }
 
-// Orphan timers — Map<sessionId, timeout> for sessions with zero clients
-const orphanTimers = new Map();
+// Sessions nobody is looking at, and when they may be ended (lib/session-retention.js).
+const retention = createRetention();
 
 function getClientsForSession(sessionId) {
   if (!sessionClients.has(sessionId)) {
@@ -340,6 +339,12 @@ function ownerSocketLeft(id, ws) {
   if (!stillThere) tabOwners.scheduleRelease(id);
 }
 
+/** Whether the desktop app with this instance id is connected. */
+function instanceConnected(instance) {
+  if (!instance) return false;
+  return [...controlClients].some((c) => c.readyState === 1 && c._instance === instance);
+}
+
 /** Tell every Electron instance the session list changed, so each mirrors it. */
 function notifySessionsChanged() {
   const msg = JSON.stringify({ type: 'sessions-changed', sessions: sessionListForControl() });
@@ -357,32 +362,36 @@ function broadcastAll(msg) {
   }
 }
 
-/**
- * Start an orphan timer for a session. If no client reconnects within
- * ORPHAN_TIMEOUT_MS, the session is killed.
- */
+/** The session's last viewer left without closing it: it is kept, not killed. */
 function startOrphanTimer(sessionId) {
-  clearOrphanTimer(sessionId);
   if (HEADLESS) return; // no viewer is the normal state here, not abandonment
-  orphanTimers.set(sessionId, setTimeout(() => {
-    orphanTimers.delete(sessionId);
-    const clients = sessionClients.get(sessionId);
-    if (!clients || clients.size === 0) {
-      console.log(`[orphan] Killing orphaned session ${sessionId} after timeout`);
-      ptyManager.kill(sessionId);
-      sessionClients.delete(sessionId);
-      sessionWindows.delete(sessionId);
-    }
-  }, ORPHAN_TIMEOUT_MS));
+  retention.unwatched(sessionId);
 }
 
 function clearOrphanTimer(sessionId) {
-  const timer = orphanTimers.get(sessionId);
-  if (timer) {
-    clearTimeout(timer);
-    orphanTimers.delete(sessionId);
+  retention.watched(sessionId);
+}
+
+/** End a session on purpose and drop everything kept about it. */
+function endSession(sessionId) {
+  ptyManager.kill(sessionId);
+  clearOrphanTimer(sessionId);
+  sessionClients.delete(sessionId);
+  sessionWindows.delete(sessionId);
+}
+
+/** End sessions left unwatched for the whole retention period. */
+function reapUnwatchedSessions() {
+  retention.setAppConnected([...controlClients].some((c) => c.readyState === 1));
+  for (const sessionId of retention.due(retentionMs(readSettings()))) {
+    const clients = sessionClients.get(sessionId);
+    if (clients && clients.size > 0) { retention.watched(sessionId); continue; }
+    console.log(`[retention] ending session ${sessionId}: nobody has looked at it for the retention period`);
+    endSession(sessionId);
   }
 }
+const retentionSweep = setInterval(reapUnwatchedSessions, SWEEP_MS);
+retentionSweep.unref(); // never holds the process open
 
 // Serve xterm from node_modules
 app.use('/xterm', express.static(path.join(__dirname, 'node_modules/@xterm/xterm')));
@@ -1285,6 +1294,8 @@ wss.on('connection', (ws, req) => {
       case 'register-control': {
         // Allowed for any authenticated connection (localhost or remote with valid key).
         controlClients.add(ws);
+        retention.setAppConnected(true);
+        if (typeof msg.instance === 'string' && msg.instance) ws._instance = msg.instance.slice(0, 64);
         ws._controlLocal = isLocalWs;
         ws._controlAddr = isLocalWs ? 'local' : wsAddr;
 
@@ -1328,6 +1339,20 @@ wss.on('connection', (ws, req) => {
         // can go straight to the owner or fall back when the window is gone.
         if (!controlClients.has(ws) || !Array.isArray(msg.windowIds)) break;
         ws._windowIds = msg.windowIds.map(String);
+        break;
+      }
+
+      case 'close-window': {
+        // A window was closed on purpose: end the sessions its tabs opened.
+        // Scoped to the sending app's own sessions, so a same-numbered window
+        // of another app is never touched; a tab someone else drives lives on.
+        if (!controlClients.has(ws) || !ws._instance || msg.windowId == null) break;
+        const closer = normalizeClient(msg.client, ws._client.id);
+        for (const [id, wId] of [...sessionWindows]) {
+          if (wId !== String(msg.windowId) || sessionInstances.get(id) !== ws._instance) continue;
+          if (!tabOwners.mayDrive(id, closer)) continue;
+          endSession(id);
+        }
         break;
       }
 
@@ -1392,6 +1417,13 @@ wss.on('connection', (ws, req) => {
         sessionId = targetId;
         getClientsForSession(targetId).add(ws);
         clearOrphanTimer(targetId);
+        // A tab in a desktop app took over a session whose own app is gone
+        // (it crashed and this one replaced it): the session is this app's
+        // now, so closing its window ends it.
+        if (typeof msg.instance === 'string' && msg.instance && !instanceConnected(sessionInstances.get(targetId))) {
+          sessionInstances.set(targetId, msg.instance.slice(0, 64));
+          if (msg.windowId != null) sessionWindows.set(targetId, String(msg.windowId));
+        }
         const owner = tabOwners.get(targetId);
         if (owner && owner.id === ws._client.id) tabOwners.cancelRelease(targetId);
         statusline.pushSoon(targetId, 300);
@@ -1486,6 +1518,7 @@ wss.on('connection', (ws, req) => {
 
   ws.on('close', () => {
     controlClients.delete(ws);
+    if (![...controlClients].some((c) => c.readyState === 1)) retention.setAppConnected(false);
     if (ws === controllerClient) {
       controllerClient = null;
       serverDebugLog('[control] controller disconnected — starting failover grace timer');
@@ -1572,7 +1605,7 @@ function startServer() {
   });
 }
 
-module.exports = { startServer, setTabOpener, setOnSettingsChanged, ptyManager, PORT, pushNotifier, sanitizeProjectName, resolveProjectChild, projectRoots, RESOLVED_PROJECTS_ROOT, buildAgentCommand, buildOpenTabMessage, serializeAgent, pickDisplayIps };
+module.exports = { reapUnwatchedSessions, startServer, setTabOpener, setOnSettingsChanged, ptyManager, PORT, pushNotifier, sanitizeProjectName, resolveProjectChild, projectRoots, RESOLVED_PROJECTS_ROOT, buildAgentCommand, buildOpenTabMessage, serializeAgent, pickDisplayIps };
 
 if (require.main === module) {
   // Last line of defense: the detached server holds every live session, so a

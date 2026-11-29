@@ -10,6 +10,10 @@ const { checkForUpdate, applyUpdate } = require('./lib/auto-update');
 const { shouldNotify, describeAttention, createDesktopNotifier } = require('./lib/desktop-notify');
 
 const TAB_BAR_HEIGHT = 42;
+// Closing a tab: how long its page gets to send the session kill before it is
+// destroyed, and how long an unresponsive page is waited for.
+const KILL_FLUSH_MS = 150;
+const KILL_HANDOVER_TIMEOUT_MS = 1500;
 const APP_ICON = path.join(__dirname, 'ai-tabs.ico');
 const SETTINGS_FILE = path.join(__dirname, 'data', 'settings.json');
 
@@ -412,7 +416,7 @@ function connectControlWs() {
     const claim = !hasRegisteredControl;
     hasRegisteredControl = true;
     controlLog(`[control] WS open, sending register-control (claim=${claim})`);
-    ws.send(JSON.stringify({ type: 'register-control', claim }));
+    ws.send(JSON.stringify({ type: 'register-control', claim, instance: INSTANCE_ID }));
     reportControlWindows();
   });
 
@@ -633,7 +637,7 @@ async function reconcileTabs(sessions) {
       if (sid == null) continue; // not a session tab (landing page etc.) — leave it
       if (wanted.has(sid)) {
         if (seen.has(sid)) {
-          closeTab(st, tab.id); // duplicate viewer of the same session
+          closeTab(st, tab.id, { keepSession: true }); // duplicate viewer: the other tab still shows it
         } else {
           seen.add(sid);
         }
@@ -860,6 +864,19 @@ function createWindow(opts = {}) {
     if (!restarting && !quitting && !isRemoteMode && isController === true && !knownControlPeer) {
       fetch(`http://localhost:${PORT}/api/windows/${winId}/kill-sessions`, { method: 'POST' }).catch(() => {});
     }
+    // The same on purpose-close, said in a way that is safe with peers: the
+    // server ends only the sessions this app's own tabs in this window
+    // opened or took over. Without it they would sit unwatched for the whole
+    // retention period, since a closing page no longer kills its session.
+    if (!restarting && !quitting && !isRemoteMode && controlWs && controlWs.readyState === 1) {
+      try {
+        controlWs.send(JSON.stringify({
+          type: 'close-window', windowId: winId, client: clientIdentity.loadIdentity(IDENTITY_FILE),
+        }));
+      } catch (e) {
+        controlLog(`[control] close-window send failed: ${e.message}`);
+      }
+    }
     windows.delete(winId);
     reportControlWindows();
     // Destroy ghost overlay when last user window closes so app can quit
@@ -1018,26 +1035,38 @@ function switchTab(state, id) {
   sendTabsUpdate(state);
 }
 
-function closeTab(state, id) {
+/**
+ * Close a tab. By default that ends its session; keepSession closes only this
+ * view of it (a duplicate viewer, a tab whose session is already gone), and
+ * the session lives on for whoever else shows it.
+ */
+function closeTab(state, id, { keepSession = false } = {}) {
   const idx = state.tabs.findIndex(t => t.id === id);
   if (idx === -1) return;
 
   const tab = state.tabs[idx];
   if (tab.locked) return;
 
-  // Send kill via JS before destroying — beforeunload alone is unreliable.
-  // The server only kills a session this user drives (or nobody does); one
-  // someone else drives lives on, so it is not mirrored back in.
-  if (tab.sessionId != null) dismissedSessions.add(tab.sessionId);
+  // The kill is sent here, explicitly: a page going away never ends its
+  // session by itself. The server only kills a session this user drives (or
+  // nobody does); one someone else drives lives on, so it is not mirrored
+  // back in.
+  if (tab.sessionId != null && !keepSession) dismissedSessions.add(tab.sessionId);
   const wc = tab.view.webContents;
-  if (!wc.isDestroyed()) {
+  // The view leaves the window now; its page is destroyed once the kill has
+  // had time to go out, or the session would be left running unwatched.
+  const destroy = () => { if (!wc.isDestroyed()) wc.close(); };
+  if (!wc.isDestroyed() && !keepSession) {
+    const fallback = setTimeout(destroy, KILL_HANDOVER_TIMEOUT_MS);
     wc.executeJavaScript(
       `(() => { try { if (window._ws && window._ws.readyState === WebSocket.OPEN) window._ws.send(JSON.stringify({type:'kill'})); } catch(e){} return window._sessionId; })()`
-    ).then((sid) => { if (sid != null) dismissedSessions.add(sid); }).catch(() => {});
+    ).then((sid) => { if (sid != null) dismissedSessions.add(sid); }).catch(() => {})
+      .finally(() => { clearTimeout(fallback); setTimeout(destroy, KILL_FLUSH_MS); });
+  } else {
+    destroy();
   }
 
   state.win.contentView.removeChildView(tab.view);
-  tab.view.webContents.close();
   state.tabs.splice(idx, 1);
 
   if (state.tabs.length === 0) {

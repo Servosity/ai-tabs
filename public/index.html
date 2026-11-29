@@ -1365,6 +1365,10 @@
                 type: 'attach', sessionId, client: me,
                 cols: dims ? dims.cols : 120,
                 rows: dims ? dims.rows : 30,
+                // The desktop app and window showing it, so a session whose
+                // own app is gone belongs to this one from here on.
+                instance: paramInstance || undefined,
+                windowId: paramWindowId || undefined,
               }));
             } else {
               const dims = fitAddon.proposeDimensions();
@@ -1535,19 +1539,10 @@
           wireWebSocket(ws, paramSessionId != null);
         });
 
-        // Kill session when an Electron tab is intentionally closed. This is a
-        // backstop only — main.js destroyTab() injects the same kill explicitly.
-        // It must NOT run in plain browsers: there, beforeunload also fires on
-        // refresh and navigation, which killed live sessions (2026-08-25). A
-        // browser client that goes away for good is reaped by the server's
-        // orphan timer instead.
-        if (navigator.userAgent.includes('Electron')) {
-          window.addEventListener('beforeunload', () => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'kill' }));
-            }
-          });
-        }
+        // A page going away never ends its session: unload also fires on a
+        // reload, a renderer restart and an app that is being replaced, and
+        // each of those killed live sessions. Closing a tab or a window ends
+        // its sessions explicitly, from main.js (closeTab, close-window).
 
         // Resize handling — a watcher keeps the driver's size (followSize)
         new ResizeObserver(() => pushSize()).observe(container);
