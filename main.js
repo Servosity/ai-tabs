@@ -19,6 +19,10 @@ const KILL_FLUSH_MS = 150;
 const KILL_HANDOVER_TIMEOUT_MS = 1500;
 // Tab changes come in bursts (a drag, a restore): report the layout once after.
 const LAYOUT_REPORT_DELAY_MS = 1000;
+// A tab page that shows a session: it is given a folder or a session to attach to.
+const TERMINAL_URL_RE = /[?&](cwd|sessionId)=/;
+// A dead local server is started again, but not in a tight loop.
+const SERVER_RESPAWN_MIN_GAP_MS = 15 * 1000;
 const APP_ICON = path.join(__dirname, 'ai-tabs.ico');
 const SETTINGS_FILE = path.join(__dirname, 'data', 'settings.json');
 
@@ -206,6 +210,9 @@ let knownControlPeer = false;
 // also yields a control-ready with a full session list, and this process may
 // already hold live tabs for those sessions.
 let controlBootstrapped = false;
+// The server process this app last heard from (its boot id). A different one
+// on reconnect means the server died and was replaced.
+let serverBoot = null;
 let foreignDragTarget = null; // { winId, insertIndex } — tracks cross-window tab bar drop target
 // Set by the server's control handshake. `null` until the first control-ready
 // arrives and treated as "don't touch shared state". True while this instance
@@ -258,6 +265,24 @@ function apiFetch(url, init = {}) {
   return fetch(url, { ...init, headers });
 }
 
+/**
+ * Spawn server.js as a detached process so it outlives Electron restarts.
+ * ELECTRON_RUN_AS_NODE=1 makes the Electron binary act as Node.js.
+ * If a server is already running (EADDRINUSE), the spawned child exits cleanly.
+ */
+function spawnServerProcess() {
+  try {
+    const child = require('child_process').spawn(process.execPath, [path.join(__dirname, 'server.js')], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    });
+    child.unref();
+  } catch (err) {
+    console.error(`[server] could not start: ${err.message}`);
+  }
+}
+
 async function startExpressServer() {
   if (isRemoteMode) {
     // Remote mode: connect to another machine's ai-tabs server — don't start
@@ -267,19 +292,7 @@ async function startExpressServer() {
     return waitForRemoteHealth(remoteServerUrl, apiFetch);
   }
 
-  const { spawn } = require('child_process');
-
-  // Spawn server.js as a detached process so it outlives Electron restarts.
-  // ELECTRON_RUN_AS_NODE=1 makes the Electron binary act as Node.js.
-  // If a server is already running (EADDRINUSE), the spawned child exits cleanly.
-  try {
-    const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-      detached: true,
-      stdio: 'ignore',
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-    });
-    child.unref();
-  } catch {}
+  spawnServerProcess();
 
   // Wait up to 5 s for the server to respond
   for (let i = 0; i < 50; i++) {
@@ -446,8 +459,10 @@ function connectControlWs() {
         // Not primary means some other control connection currently holds
         // the slot — direct evidence of a peer. See knownControlPeer above.
         if (!isController) knownControlPeer = true;
-        controlLog(`[control] control-ready received, sessions=${(msg.sessions||[]).length}, isController=${isController}, controller=${JSON.stringify(msg.controller || null)}`);
-        onControlReady(msg.sessions || [], msg.controller || null);
+        controlLog(`[control] control-ready received, sessions=${(msg.sessions||[]).length}, isController=${isController}, controller=${JSON.stringify(msg.controller || null)}, restoring=${msg.restoring || 0}`);
+        if (serverBoot && msg.boot && msg.boot !== serverBoot) dropTabsOfLostServer();
+        if (msg.boot) serverBoot = msg.boot;
+        onControlReady(msg.sessions || [], msg.controller || null, msg.restoring || 0);
         break;
 
       case 'control-granted':
@@ -568,6 +583,9 @@ function connectControlWs() {
 
   ws.on('error', (err) => {
     controlLog(`[control] WS error: ${err.message}`);
+    // Nothing is listening: the local server died. Start it again; it reopens
+    // the saved tabs once this window reconnects.
+    if (err.code === 'ECONNREFUSED' && !isRemoteMode && !quitting && !restarting) respawnServer();
   });
 }
 
@@ -580,6 +598,16 @@ function reportControlWindows() {
   } catch (e) {
     controlLog(`[control] control-windows send failed: ${e.message}`);
   }
+}
+
+let lastServerRespawn = 0;
+
+/** Start the local server again after it died under a running window. */
+function respawnServer() {
+  if (Date.now() - lastServerRespawn < SERVER_RESPAWN_MIN_GAP_MS) return;
+  lastServerRespawn = Date.now();
+  crashLog.record('server-lost', 'the local server stopped answering: starting it again');
+  spawnServerProcess();
 }
 
 /** Tell the server this app is going away on purpose, so it does not reopen the window. */
@@ -603,7 +631,26 @@ function relaunchApp() {
   app.quit();
 }
 
-function onControlReady(sessions, controller) {
+/**
+ * The server this app was connected to is gone and another has taken its
+ * place: every session its tabs showed went with it. Close those tabs (the
+ * new server reopens the saved ones); pages with no session stay.
+ */
+function dropTabsOfLostServer() {
+  controlLog('[control] a new server process answered: closing the tabs of the lost one');
+  crashLog.record('server-replaced', 'the server process changed under this window');
+  for (const state of windows.values()) {
+    for (const tab of [...state.tabs]) {
+      if (tab.locked || !tab.terminal) continue;
+      // The last tab closing would close the window: keep the window.
+      if (state.tabs.length === 1) break;
+      closeTab(state, tab.id, { keepSession: true });
+    }
+  }
+  dismissedSessions.clear(); // ids of the lost server mean nothing to the new one
+}
+
+function onControlReady(sessions, controller, restoring = 0) {
   const state = windows.values().next().value;
   if (!state) return;
 
@@ -636,8 +683,10 @@ function onControlReady(sessions, controller) {
         sessionId: session.id,
       });
     }
-  } else if (!isRemoteMode) {
-    // Fresh local start with no existing sessions — open favorites
+  } else if (!isRemoteMode && restoring === 0) {
+    // Fresh local start with no existing sessions — open favorites. Not when
+    // the server is about to reopen saved tabs: a favorite project would
+    // open twice, once fresh and once resumed.
     loadFavorites(state);
   }
 }
@@ -670,7 +719,10 @@ async function reconcileTabs(sessions) {
           seen.add(sid);
         }
       } else {
-        closeTab(st, tab.id);
+        // Its session is not in the server's list. If it is really gone
+        // there is nothing to kill; if the list was a moment old (a tab
+        // opened while this ran), killing would end a live session.
+        closeTab(st, tab.id, { keepSession: true });
       }
     }
   }
@@ -1001,6 +1053,8 @@ function createTab(state, url, title, pinned = false, background = false, muted 
     id, view, title: title || 'Loading...', customTitle: title || null, pinned,
     flashing: false, idle: false, lastIdleFalseAt: 0, muted: !!muted, locked: !!locked, agent: tabAgent,
     newMedia: 0,
+    // Shows a session (as opposed to the landing page or a settings page).
+    terminal: TERMINAL_URL_RE.test(url),
     // Known synchronously only for tabs created from a session the server
     // already told us about (reconnect/reconcile). null for a freshly
     // launched session tab until the renderer reports window._sessionId —

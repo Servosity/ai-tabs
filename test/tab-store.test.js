@@ -152,3 +152,60 @@ test('a session whose process ends by itself stays in the list, marked ended', (
   exits.at(-1)({ exitCode: 0 });
   assert.notEqual(server.tabStore.get(sessionId).endedAt, null);
 });
+
+// ── Reopening what the last run left ──
+
+test('saved tabs are reopened through the first app that connects, as resumed agent tabs', (t) => {
+  fakePty(t);
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-tabs-restore-'));
+  fs.writeFileSync(process.env.AI_TABS_TABS_FILE, JSON.stringify({
+    version: 1, savedAt: T0, planned: false, pending: [],
+    tabs: [
+      { sessionId: 7, cwd, agentId: 'claude', agentSessionId: SID_A, state: 'working', title: 'Billing', pinned: true, order: 0 },
+      { sessionId: 8, cwd: path.join(cwd, 'gone'), agentId: 'claude', agentSessionId: SID_B, state: 'waiting', order: 1 },
+    ],
+  }));
+  server.tabStore.begin(canResume);
+
+  const app = connect();
+  app.receive({ type: 'register-control', instance: 'inst-a', claim: true }); // a freshly started app takes control
+  const ready = app.sent.find((m) => m.type === 'control-ready');
+  assert.equal(ready.restoring, 2);
+  const asked = app.sent.filter((m) => m.type === 'open-tab');
+  assert.equal(asked.length, 1, 'the tab whose folder is gone is dropped, not asked for');
+  assert.deepEqual(
+    { title: asked[0].title, pinned: asked[0].pinned, background: asked[0].background, agent: new URL(asked[0].url).searchParams.get('agent') },
+    { title: 'Billing', pinned: true, background: true, agent: 'claude' },
+  );
+  assert.ok(!asked[0].url.includes(SID_A), 'the session id never rides in the tab address');
+
+  // Asking again before the tab exists does not open a second one.
+  server.restorePendingTabs();
+  assert.equal(app.sent.filter((m) => m.type === 'open-tab').length, 1);
+
+  const page = connect();
+  page.receive({ type: 'create', cwd, cols: 80, rows: 24, launchAgent: 'claude', requestId: asked[0].requestId, instance: 'inst-a' });
+  const sessionId = page.sent.find((m) => m.type === 'created').sessionId;
+  assert.deepEqual(server.tabStore.pending(), []);
+  const saved = server.tabStore.get(sessionId);
+  assert.deepEqual(
+    { agentSessionId: saved.agentSessionId, state: saved.state },
+    { agentSessionId: SID_A, state: 'working' },
+    'restorable again at once, and still owed its keep-going prompt',
+  );
+  page.receive({ type: 'kill' });
+});
+
+test('a tab left over from an earlier server process cannot attach to a reused session number', (t) => {
+  fakePty(t);
+  const page = connect();
+  page.receive({ type: 'create', cwd: os.tmpdir(), cols: 80, rows: 24 });
+  const created = page.sent.find((m) => m.type === 'created');
+  const stale = connect();
+  stale.receive({ type: 'attach', sessionId: created.sessionId, boot: 'some-earlier-server' });
+  assert.deepEqual(stale.sent.map((m) => m.type), ['error']);
+  const current = connect();
+  current.receive({ type: 'attach', sessionId: created.sessionId, boot: created.boot });
+  assert.equal(current.sent[0].type, 'attached');
+  t.after(() => { page.close(); current.close(); });
+});

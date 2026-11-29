@@ -306,9 +306,10 @@ function statuslineHookArgs(agent) {
 }
 
 // What the server did to recover by itself goes in the same log as crashes.
+// (Beside the saved tab list, so a test's temp folder gets both.)
 const recoveryLog = createCrashLog({
-  file: path.join(__dirname, 'data', 'crash.log'),
-  runsDir: path.join(__dirname, 'data', 'runs'),
+  file: path.join(path.dirname(TABS_FILE), 'crash.log'),
+  runsDir: path.join(path.dirname(TABS_FILE), 'runs'),
 });
 
 // What this running server does without outside help, by the names other
@@ -422,6 +423,60 @@ const tabOwners = createTabOwners({
   graceMs: TAB_OWNER_GRACE_MS,
   onChange: (id) => broadcastToSession(id, ownerMessage(id)),
 });
+// This server process. Session ids restart at 1 in every process, so a tab
+// left over from an earlier server must not attach to whatever session now
+// carries its old number: it says which server it knew, and is refused.
+const BOOT_ID = crypto.randomUUID();
+
+// ── Reopening saved tabs (lib/tab-store.js) ──
+// Tabs the last run left open, waiting for an app to open them in:
+// the agent's session id → { requestId, at } once asked for.
+const restoreAsked = new Map();
+const RESTORE_RETRY_MS = 60 * 1000; // a tab asked for but never created is asked for again
+const KEEP_GOING_PROMPT = 'ai-tabs restarted (a crash, an update or the computer restarting) while you were working, '
+  + 'which ended this session. Check where you left off and keep going.';
+
+/**
+ * Ask for a tab for every saved one still waiting. Needs somewhere to open
+ * them (a controlling app, or a headless host), so it runs when one arrives;
+ * calling it again is harmless.
+ */
+function restorePendingTabs() {
+  for (const tab of tabStore.pending()) {
+    const asked = restoreAsked.get(tab.agentSessionId);
+    if (asked && Date.now() - asked.at < RESTORE_RETRY_MS) continue;
+    if (!isExistingDir(tab.cwd)) {
+      recoveryLog.record('restore-skipped', `${tab.cwd} is gone (${tab.agentId} ${tab.agentSessionId})`);
+      tabStore.restored(tab.agentSessionId);
+      continue;
+    }
+    const result = openTab({
+      cwd: tab.cwd, agent: tab.agentId, resume: tab.agentSessionId,
+      // Only an agent that was in the middle of something is told to carry on.
+      prompt: tab.state === agentState.WORKING ? KEEP_GOING_PROMPT : undefined,
+      title: tab.title || path.basename(tab.cwd), background: true, pinned: tab.pinned, muted: tab.muted,
+    });
+    if (result.alreadyOpen) {
+      tabStore.restored(tab.agentSessionId); // something else reopened it first
+    } else if (result.error && result.status !== 503) {
+      recoveryLog.record('restore-skipped', `${tab.cwd}: ${result.error}`);
+      tabStore.restored(tab.agentSessionId);
+    } else if (!result.error) {
+      restoreAsked.set(tab.agentSessionId, { requestId: result.requestId, at: Date.now() });
+      recoveryLog.record('restore-tab', `${tab.cwd} (${tab.agentId} ${tab.agentSessionId}, was ${tab.state || 'unknown'})`);
+    }
+  }
+}
+
+/** The live session already running this agent session, or null. */
+function sessionRunning(agentSessionId) {
+  for (const id of ptyManager.sessions.keys()) {
+    const agent = agentState.get(id);
+    if (agent && agent.agentSessionId === agentSessionId) return id;
+  }
+  return null;
+}
+
 // Sessions a close-tab API call is ending: any client's kill goes through.
 const closingSessions = new Set();
 // sessionId → the Electron instance whose tab created it, so each instance
@@ -992,6 +1047,9 @@ function openTab({ cwd, command, title, background, claude, agent, resume, promp
   const launch = parseLaunchRequest(agentId, { resume, prompt });
   if (launch && launch.error) return { status: 400, error: launch.error };
   if (launch && command) return { status: 400, error: 'command replaces the agent launch: it cannot be combined with resume or prompt' };
+  // Two tabs on one agent session would write the same transcript.
+  const running = launch && launch.resume ? sessionRunning(launch.resume) : null;
+  if (running !== null) return { requestId: null, alreadyOpen: true, sessionId: running };
 
   const requestId = crypto.randomUUID();
   pendingRequests.set(requestId, {
@@ -1399,8 +1457,16 @@ function createSession(msg, ws) {
   // PTY ids restart at 1 per server process: drop any media an earlier
   // process left under this id before its hooks can fire.
   media.beginSession(id);
+  if (launch && launch.resume) {
+    // Known before the agent's first hook: if this run dies in the next few
+    // seconds too, the tab is still one that can be reopened.
+    agentState.noteSessionId(id, launch.resume);
+    if (launch.prompt) tabStore.setAgent(id, { state: agentState.WORKING });
+    tabStore.restored(launch.resume);
+    restoreAsked.delete(launch.resume);
+  }
   if (ws) {
-    ws.send(JSON.stringify({ type: 'created', sessionId: id }));
+    ws.send(JSON.stringify({ type: 'created', sessionId: id, boot: BOOT_ID }));
     ws.send(JSON.stringify(ownerMessage(id)));
   }
   notifySessionsChanged();
@@ -1494,6 +1560,10 @@ wss.on('connection', (ws, req) => {
           sessions: sessionListForControl(),
           isPrimary: isController,
           controller: isController ? null : { by: controllerClient._controlAddr },
+          boot: BOOT_ID,
+          // Saved tabs about to be reopened here: the app skips its own
+          // start-up tabs (favorites) so no project opens twice.
+          restoring: tabStore.pending().length,
         }));
         // A claiming registrant (a freshly launched window) preempts the
         // current holder — newest wins, uniformly for local and remote.
@@ -1506,6 +1576,7 @@ wss.on('connection', (ws, req) => {
         if (wantsControl && (!isController || graceWasPending || staleController)) {
           grantControl(ws);
         }
+        restorePendingTabs();
         break;
       }
 
@@ -1606,7 +1677,8 @@ wss.on('connection', (ws, req) => {
       case 'attach': {
         // Mobile/remote client attaching to an existing session
         const targetId = parseInt(msg.sessionId);
-        if (!ptyManager.sessions.has(targetId)) {
+        const otherServer = typeof msg.boot === 'string' && msg.boot !== BOOT_ID;
+        if (otherServer || !ptyManager.sessions.has(targetId)) {
           ws.send(JSON.stringify({ type: 'error', message: 'Session not found' }));
           break;
         }
@@ -1646,7 +1718,7 @@ wss.on('connection', (ws, req) => {
         const onAltScreen = ptyManager.isAltScreen(targetId);
         const scrollback = onAltScreen ? '' : (ptyManager.getRecentOutputPlain(targetId) || '');
         const info = ptyManager.getSessionInfo(targetId);
-        ws.send(JSON.stringify({ type: 'attached', sessionId: targetId, info, scrollback, altScreen: onAltScreen }));
+        ws.send(JSON.stringify({ type: 'attached', sessionId: targetId, boot: BOOT_ID, info, scrollback, altScreen: onAltScreen }));
         ws.send(JSON.stringify(ownerMessage(targetId)));
 
         // Nudge after the client's own fit()/resize has landed, so the app
@@ -1812,7 +1884,7 @@ function startServer() {
   });
 }
 
-module.exports = { reapUnwatchedSessions, tabStore, startServer, setTabOpener, setOnSettingsChanged, ptyManager, PORT, pushNotifier, sanitizeProjectName, resolveProjectChild, projectRoots, RESOLVED_PROJECTS_ROOT, buildAgentCommand, buildOpenTabMessage, serializeAgent, pickDisplayIps };
+module.exports = { reapUnwatchedSessions, restorePendingTabs, tabStore, startServer, setTabOpener, setOnSettingsChanged, ptyManager, PORT, pushNotifier, sanitizeProjectName, resolveProjectChild, projectRoots, RESOLVED_PROJECTS_ROOT, buildAgentCommand, buildOpenTabMessage, serializeAgent, pickDisplayIps };
 
 if (require.main === module) {
   // Last line of defense: the detached server holds every live session, so a
@@ -1830,6 +1902,15 @@ if (require.main === module) {
       console.log(`Port ${PORT} already in use — deferring to running server`);
       process.exit(0);
     }
+    // This process owns the port: take over the saved tab list. What the last
+    // run left open (it died, the machine restarted, or it restarted itself
+    // for an update) is reopened as soon as there is an app to open it in.
+    const { pending, planned } = tabStore.begin((agentId, id) => !!agents.resumeArgs(agentId, id));
+    if (pending.length > 0) {
+      recoveryLog.record('restore-planned', `${pending.length} saved tab(s) to reopen${planned ? ' after a planned restart' : ''}`);
+    }
+    capabilities.push('restore-tabs');
+    if (HEADLESS) restorePendingTabs();
   }).catch((err) => {
     console.error('Failed to start server:', err);
     process.exit(1);

@@ -1355,6 +1355,8 @@
           document.title = projectName;
         }
 
+        let serverBoot = null; // the server process this tab's session lives in
+
         function wireWebSocket(sock, isReconnect) {
           window.__aiTabsWs = sock;
           sock.onopen = () => {
@@ -1363,6 +1365,9 @@
               const dims = fitAddon.proposeDimensions();
               sock.send(JSON.stringify({
                 type: 'attach', sessionId, client: me,
+                // Which server this tab knew: a replacement server reuses
+                // session numbers and must not hand it someone else's.
+                boot: serverBoot || undefined,
                 cols: dims ? dims.cols : 120,
                 rows: dims ? dims.rows : 30,
                 // The desktop app and window showing it, so a session whose
@@ -1403,12 +1408,14 @@
 
             switch (msg.type) {
               case 'created':
+                serverBoot = msg.boot || null;
                 sessionId = msg.sessionId;
                 window._sessionId = sessionId;
                 reconnectAttempt = 0;
                 if (inlineMarks) inlineMarks.attach(sessionId);
                 break;
               case 'attached':
+                serverBoot = msg.boot || null;
                 sessionId = msg.sessionId;
                 window._sessionId = sessionId;
                 reconnectAttempt = 0;
