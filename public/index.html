@@ -534,6 +534,7 @@
   <script src="/term-search.js"></script>
   <script src="/osc52.js"></script>
   <script src="/term-links.js"></script>
+  <script src="/term-gpu.js"></script>
   <script src="/sl-rate-limits.js"></script>
   <script src="/tab-share.js"></script>
   <script src="/inline-match.js"></script>
@@ -647,23 +648,26 @@
 
         // WebGL renderer — hardware-accelerated, much better for complex TUIs.
         // Skipped when ligatures are on: only the DOM renderer shapes them.
-        let webglAddon = null;
+        // Only the tab on screen holds a WebGL context, and a lost context
+        // (driver reset, GPU process crash) falls back to the DOM renderer
+        // instead of leaving the tab blank: public/term-gpu.js.
+        let gpu = null;
         if (useLigatures) {
           container.classList.add('ligatures');
         } else {
-          try {
-            webglAddon = new WebglAddon.WebglAddon();
-            term.loadAddon(webglAddon);
-          } catch (e) {
-            console.warn('WebGL addon failed, using DOM renderer:', e);
-          }
+          gpu = TermGpu.createGpuRenderer({
+            term,
+            createAddon: () => new WebglAddon.WebglAddon(),
+            active: !isBackgroundTab,
+            log: (msg) => console.warn('[gpu]', msg),
+          });
         }
 
         // WebGL texture atlas can corrupt over time (xterm.js #4757) — glyphs
         // render with wrong sprite, most visibly on capital letters. Clear the
         // atlas on a timer and on focus to rebuild before corruption shows.
         function clearAtlas() {
-          try { webglAddon && webglAddon.clearTextureAtlas(); } catch {}
+          if (gpu) gpu.clearAtlas();
         }
         const atlasClearInterval = setInterval(clearAtlas, 60000);
         window.addEventListener('beforeunload', () => clearInterval(atlasClearInterval));
@@ -1590,7 +1594,9 @@
         // main process), the renderer's window fires a 'focus' event.  Use it
         // to reclaim xterm's textarea so keystrokes reach the PTY.
         // No IPC/preload needed — this uses the browser's built-in focus event.
+        // Also turns WebGL on for a tab raised before its page had loaded.
         window.addEventListener('focus', () => {
+          if (gpu) gpu.activate();
           term.focus();
           clearAtlas();
         });
@@ -1598,8 +1604,16 @@
         // Called by main process via executeJavaScript on tab switch —
         // refit terminal to current bounds and send resize to server.
         window._activateTab = () => {
+          if (gpu) gpu.activate();
           pushSize();
           term.focus();
+        };
+        // Called by main when another tab is raised over this one, and when
+        // Electron's GPU process went away (lib/gpu-recovery.js).
+        window._deactivateTab = () => { if (gpu) gpu.deactivate(); };
+        window._gpuReset = () => {
+          if (gpu) gpu.gpuReset();
+          term.refresh(0, term.rows - 1);
         };
       });
 

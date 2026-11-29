@@ -147,6 +147,33 @@ watchElectron(crashLog, require('electron'), {
   },
 });
 
+// ── GPU process crash ── a driver reset takes the GPU process down and leaves
+// the views white; repaint them and have each tab rebuild its renderer
+// (lib/gpu-recovery.js, public/term-gpu.js). Chromium otherwise blocks WebGL
+// for an origin whose page was on the GPU when it reset, and the tabs would
+// stay on the slower DOM renderer for the rest of the run. Before app ready.
+app.disableDomainBlockingFor3DAPIs();
+require('./lib/gpu-recovery').watchGpu({
+  app,
+  log: (msg) => console.warn(`[gpu] ${msg}`),
+  recover: () => {
+    crashLog.record('gpu-recover', { windows: windows.size });
+    for (const state of windows.values()) {
+      if (!state.win || state.win.isDestroyed()) continue;
+      const views = [state.tabBarView, ...state.tabs.map(t => t.view)];
+      for (const view of views) {
+        const wc = view.webContents;
+        if (wc.isDestroyed()) continue;
+        wc.invalidate();
+        if (view !== state.tabBarView) {
+          wc.executeJavaScript('if(window._gpuReset)window._gpuReset()').catch(() => {});
+        }
+      }
+      layoutViews(state);
+    }
+  },
+});
+
 // Multiple instances (local or remote) are allowed to run side by side and
 // all stay usable: each shows every session (sessions-changed → adoptSessions)
 // and who types into a tab is decided per tab by the server. The controller
@@ -1130,6 +1157,13 @@ function switchTab(state, id) {
 
   const _from = state.activeTabId;
   state.activeTabId = id;
+  // The tab going behind gives up its WebGL context (public/term-gpu.js).
+  const behind = _from !== id && state.tabs.find(t => t.id === _from);
+  if (behind && !behind.view.webContents.isDestroyed()) {
+    behind.view.webContents.executeJavaScript(
+      'if(window._deactivateTab)window._deactivateTab()'
+    ).catch(() => {});
+  }
   if (debugLog._enabled) debugLog(`[switch] from=${_from} to=${id} cleared_flashing=${!!tab.flashing}`);
   tab.flashing = false;
 
