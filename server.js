@@ -33,6 +33,7 @@ const { StatuslineManager, ensureHookSettingsFile } = require('./lib/statusline'
 const projectRootsLib = require('./lib/project-roots');
 const { createRetention, retentionMs, SWEEP_MS } = require('./lib/session-retention');
 const { createAgentState } = require('./lib/agent-state');
+const { createTabStore } = require('./lib/tab-store');
 
 const crypto = require('crypto');
 
@@ -70,6 +71,8 @@ const CATEGORIES_FILE = path.join(__dirname, 'data', 'categories.json');
 const HOTKEYS_FILE = path.join(__dirname, 'data', 'hotkeys.json');
 const SETTINGS_FILE = path.join(__dirname, 'data', 'settings.json');
 const DEBUG_LOG = path.join(__dirname, 'data', 'debug.log');
+// Overridable so tests never write the real saved tab list.
+const TABS_FILE = process.env.AI_TABS_TABS_FILE || path.join(__dirname, 'data', 'tabs.json');
 
 function isDebugEnabled() {
   try {
@@ -297,8 +300,13 @@ function statuslineHookArgs(agent) {
   }
 }
 
+// The saved tab list: what to reopen when the sessions are gone (lib/tab-store.js).
+const tabStore = createTabStore({ file: TABS_FILE });
+
 // What the agent in each tab is doing, from its hooks (lib/agent-state.js).
-const agentState = createAgentState();
+const agentState = createAgentState({
+  onChange: (id) => tabStore.setAgent(id, agentState.get(id)),
+});
 
 // A first prompt an open-tab request asked for, typed once the agent is up:
 // sessionId → { prompt, timer }. Typed into the agent, not put on its command
@@ -309,6 +317,7 @@ const AGENT_SETTLE_MS = Number(process.env.AI_TABS_AGENT_SETTLE_MS || 1500);
 const AGENT_SILENT_START_MS = 20000; // an agent with no hooks never says so: type after this
 const PROMPT_SUBMIT_DELAY_MS = 400; // a fast Enter is read as part of a paste
 const MAX_PROMPT_LENGTH = 2000;
+const MAX_LAYOUT_TABS = 500; // tabs taken from one tab-layout message
 const PROMPT_FORBIDDEN_RE = /[\r\n\x00-\x08\x0b-\x1f\x7f]/; // one line, no control characters
 
 function sayFirstPrompt(sessionId, delayMs) {
@@ -413,6 +422,7 @@ function clearOrphanTimer(sessionId) {
 
 /** End a session on purpose and drop everything kept about it. */
 function endSession(sessionId) {
+  tabStore.closed(sessionId); // before the kill: its exit must not read as "was still open"
   ptyManager.kill(sessionId);
   clearOrphanTimer(sessionId);
   sessionClients.delete(sessionId);
@@ -762,6 +772,7 @@ app.post('/api/auth-password', (req, res) => {
 
 // API: kill all sessions and shut down the server process (called by Electron on quit)
 function shutdownServer() {
+  tabStore.clear(); // a deliberate quit: nothing is reopened next time
   ptyManager.killAll();
   server.close();
   setTimeout(() => process.exit(0), 300);
@@ -778,10 +789,7 @@ app.post('/api/windows/:winId/kill-sessions', (req, res) => {
   const killed = [];
   for (const [sessionId, wId] of sessionWindows) {
     if (String(wId) === String(winId)) {
-      ptyManager.kill(sessionId);
-      clearOrphanTimer(sessionId);
-      sessionClients.delete(sessionId);
-      sessionWindows.delete(sessionId);
+      endSession(sessionId);
       killed.push(sessionId);
     }
   }
@@ -795,9 +803,22 @@ app.get('/api/sessions', (req, res) => {
   const sessions = ptyManager.listSessions().map(s => {
     const clients = sessionClients.get(s.id);
     const lastLine = getLastLine(s.id);
-    return { ...s, clientCount: clients ? clients.size : 0, lastLine };
+    const agent = agentState.get(s.id);
+    return {
+      ...s, clientCount: clients ? clients.size : 0, lastLine,
+      // The agent's own session id and whether it is working or waiting,
+      // null for a plain shell or an agent that does not report.
+      agentSessionId: agent ? agent.agentSessionId : null,
+      agentState: agent ? agent.state : null,
+    };
   });
   res.json(sessions);
+});
+
+// The saved tab list: what would be reopened if the sessions were lost now,
+// and what is still waiting to be reopened from an earlier run.
+app.get('/api/tabs', (req, res) => {
+  res.json({ tabs: tabStore.list(), pending: tabStore.pending() });
 });
 
 // Get recent output for a session (plain text, escape sequences stripped)
@@ -1033,10 +1054,7 @@ app.post('/api/sessions/:id/kill', (req, res) => {
     return res.status(404).json({ error: 'Session not found' });
   }
 
-  ptyManager.kill(id);
-  clearOrphanTimer(id);
-  sessionClients.delete(id);
-  sessionWindows.delete(id);
+  endSession(id);
   res.json({ ok: true, killed: id });
 });
 
@@ -1063,12 +1081,7 @@ app.post('/api/sessions/:id/close-tab', (req, res) => {
   // here first makes the renderer reconnect/respawn under a NEW session id
   // before Electron's async window._sessionId check resolves — so the check
   // matches the stale id, the tab is never closed, and the PTY just rotates.
-  if (sessionExists && !dispatched) {
-    ptyManager.kill(id);
-    clearOrphanTimer(id);
-    sessionClients.delete(id);
-    sessionWindows.delete(id);
-  }
+  if (sessionExists && !dispatched) endSession(id);
 
   if (!dispatched && !sessionExists) {
     return res.status(404).json({ error: 'Session not found and no control client connected' });
@@ -1274,6 +1287,7 @@ function createSession(msg, ws) {
       broadcastToSession(id, { type: 'exit', exitCode });
       sessionWindows.delete(id);
       sessionInstances.delete(id);
+      tabStore.ended(id);
       agentState.forget(id);
       const unsaid = firstPrompts.get(id);
       if (unsaid) { clearTimeout(unsaid.timer); firstPrompts.delete(id); }
@@ -1313,6 +1327,9 @@ function createSession(msg, ws) {
     tabOwners.set(id, ws._client);
   }
   clearOrphanTimer(id);
+  // A raw command that starts Claude is saved as a Claude tab: its hooks
+  // report the session id, so it can come back as a normal agent tab.
+  tabStore.add(id, { cwd: msg.cwd || null, agentId: detectionAgent ? detectionAgent.id : null });
   statusline.register(id, { agent: launchAgent, cwd: msg.cwd || null });
   statusline.pushSoon(id);
   // PTY ids restart at 1 per server process: drop any media an earlier
@@ -1448,6 +1465,19 @@ wss.on('connection', (ws, req) => {
           if (wId !== String(msg.windowId) || sessionInstances.get(id) !== ws._instance) continue;
           if (!tabOwners.mayDrive(id, closer)) continue;
           endSession(id);
+        }
+        break;
+      }
+
+      case 'tab-layout': {
+        // How this app shows its tabs (title, pinned, muted, order), saved
+        // with each so a reopened tab looks the way it did. An app speaks
+        // only for the sessions its own tabs opened or took over.
+        if (!controlClients.has(ws) || !ws._instance || !Array.isArray(msg.tabs)) break;
+        for (const item of msg.tabs.slice(0, MAX_LAYOUT_TABS)) {
+          const id = item && Number.isInteger(item.sessionId) ? item.sessionId : null;
+          if (id === null || sessionInstances.get(id) !== ws._instance) continue;
+          tabStore.setLayout(id, item);
         }
         break;
       }
@@ -1601,10 +1631,7 @@ wss.on('connection', (ws, req) => {
           break;
         }
         if (sessionId != null) {
-          ptyManager.kill(sessionId);
-          clearOrphanTimer(sessionId);
-          sessionClients.delete(sessionId);
-          sessionWindows.delete(sessionId);
+          endSession(sessionId);
           sessionId = null;
         }
         break;
@@ -1647,6 +1674,7 @@ app.use('/api', apiNotFound(APP_VERSION));
 app.use('/api', apiErrorHandler());
 
 process.on('SIGINT', () => {
+  tabStore.clear();
   ptyManager.killAll();
   server.close();
   process.exit(0);
@@ -1701,7 +1729,7 @@ function startServer() {
   });
 }
 
-module.exports = { reapUnwatchedSessions, startServer, setTabOpener, setOnSettingsChanged, ptyManager, PORT, pushNotifier, sanitizeProjectName, resolveProjectChild, projectRoots, RESOLVED_PROJECTS_ROOT, buildAgentCommand, buildOpenTabMessage, serializeAgent, pickDisplayIps };
+module.exports = { reapUnwatchedSessions, tabStore, startServer, setTabOpener, setOnSettingsChanged, ptyManager, PORT, pushNotifier, sanitizeProjectName, resolveProjectChild, projectRoots, RESOLVED_PROJECTS_ROOT, buildAgentCommand, buildOpenTabMessage, serializeAgent, pickDisplayIps };
 
 if (require.main === module) {
   // Last line of defense: the detached server holds every live session, so a

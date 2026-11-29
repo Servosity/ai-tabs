@@ -14,6 +14,8 @@ const TAB_BAR_HEIGHT = 42;
 // destroyed, and how long an unresponsive page is waited for.
 const KILL_FLUSH_MS = 150;
 const KILL_HANDOVER_TIMEOUT_MS = 1500;
+// Tab changes come in bursts (a drag, a restore): report the layout once after.
+const LAYOUT_REPORT_DELAY_MS = 1000;
 const APP_ICON = path.join(__dirname, 'ai-tabs.ico');
 const SETTINGS_FILE = path.join(__dirname, 'data', 'settings.json');
 
@@ -465,6 +467,7 @@ function connectControlWs() {
 
       case 'sessions-changed':
         adoptSessions(msg.sessions || []);
+        reportTabLayoutSoon(); // a tab of ours may just have got its session
         break;
 
       case 'release-ack':
@@ -1340,8 +1343,48 @@ function bindTabToState(tab, state) {
   });
 }
 
+// ── Tab layout → server ──
+// The server saves, with each session, how its tab looks here (title, pinned,
+// muted, order), so a tab reopened after a crash or a reboot looks the same.
+let layoutTimer = null;
+
+function reportTabLayoutSoon() {
+  if (layoutTimer || quitting) return;
+  layoutTimer = setTimeout(() => {
+    layoutTimer = null;
+    reportTabLayout().catch((e) => controlLog(`[control] tab-layout failed: ${e.message}`));
+  }, LAYOUT_REPORT_DELAY_MS);
+}
+
+async function reportTabLayout() {
+  if (!controlWs || controlWs.readyState !== 1) return;
+  const tabs = [];
+  let order = 0;
+  for (const state of windows.values()) {
+    for (const tab of [...state.tabs]) {
+      if (tab.locked) continue;
+      const position = order++;
+      const wc = tab.view.webContents;
+      if (tab.sessionId == null && !wc.isDestroyed()) {
+        // A tab this app opened learns its session id from its page.
+        try {
+          const sid = await wc.executeJavaScript('window._sessionId');
+          if (Number.isInteger(sid)) tab.sessionId = sid;
+        } catch {}
+      }
+      if (!Number.isInteger(tab.sessionId)) continue;
+      tabs.push({
+        sessionId: tab.sessionId, title: tab.customTitle || null,
+        pinned: !!tab.pinned, muted: !!tab.muted, order: position,
+      });
+    }
+  }
+  if (controlWs && controlWs.readyState === 1) controlWs.send(JSON.stringify({ type: 'tab-layout', tabs }));
+}
+
 function sendTabsUpdate(state) {
   if (quitting) return;
+  reportTabLayoutSoon();
   if (!state.tabBarView || state.tabBarView.webContents.isDestroyed()) return;
   const tabData = state.tabs.map(t => ({
     id: t.id,

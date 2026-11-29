@@ -49,6 +49,7 @@ async function startTestServer(opts = {}) {
       ...process.env,
       AI_TABS_PORT: String(port),
       AI_TABS_AUTH_FILE: authFile,
+      AI_TABS_TABS_FILE: path.join(tmpDir, 'tabs.json'),
       PROJECTS_ROOT: projectsRoot,
       ...(opts.env || {}),
     },

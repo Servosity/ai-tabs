@@ -8,6 +8,16 @@ class CapturingWebSocketServer {
   }
 }
 
+// The saved tab list goes to a temp file, never the checkout's data folder.
+process.env.AI_TABS_TABS_FILE = require('node:path').join(
+  require('node:os').tmpdir(), `ai-tabs-harness-tabs-${process.pid}.json`,
+);
+process.on('exit', () => {
+  for (const suffix of ['', '.tmp']) {
+    try { require('node:fs').unlinkSync(process.env.AI_TABS_TABS_FILE + suffix); } catch {}
+  }
+});
+
 const wsPath = require.resolve('ws');
 const realWs = require(wsPath);
 require.cache[wsPath].exports = { ...realWs, WebSocketServer: CapturingWebSocketServer };
