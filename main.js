@@ -1,4 +1,7 @@
 const { app, BaseWindow, BrowserWindow, WebContentsView, Notification, clipboard, dialog, globalShortcut, ipcMain, screen, nativeImage, shell } = require('electron');
+// Overridable so a second copy can run for testing without touching the real
+// one's window state, server list and identity. Before any getPath below.
+if (process.env.AI_TABS_USER_DATA) app.setPath('userData', process.env.AI_TABS_USER_DATA);
 const { exec } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -52,7 +55,13 @@ function savedWindowBounds() {
   );
 }
 
-let BASE_URL = isRemoteMode ? remoteServerUrl : 'http://localhost:25283';
+// The local server's port; overridable like the server's own (server.js).
+const PORT = Number(process.env.AI_TABS_PORT) || 25283;
+// Started by the server after the window died (lib/app-recovery.js), not by
+// a person: nobody is there to answer a question.
+const RECOVERED = process.argv.includes('--recovered');
+
+let BASE_URL = isRemoteMode ? remoteServerUrl : `http://localhost:${PORT}`;
 
 // Same-origin test, never a string prefix: 'http://localhost:25283@evil.com/'
 // starts with BASE_URL, but its host is evil.com.
@@ -170,8 +179,6 @@ function getThemeData() {
   const preset = THEME_PRESETS[settings.theme] || THEME_PRESETS['default-purple'];
   return { terminal: preset.terminal, ui: preset.ui };
 }
-
-const PORT = 25283;
 
 // ── Multi-window state ──
 const windows = new Map(); // winId → windowState
@@ -308,6 +315,9 @@ async function warnIfServerIsStale() {
     return;
   }
   if (theirs === ours) return;
+  // Nobody is at the keyboard after an automatic reopen, and a question here
+  // would hold the window back from the sessions it came to pick up.
+  if (RECOVERED) return;
 
   const { response } = await dialog.showMessageBox({
     type: 'warning',
@@ -418,7 +428,11 @@ function connectControlWs() {
     const claim = !hasRegisteredControl;
     hasRegisteredControl = true;
     controlLog(`[control] WS open, sending register-control (claim=${claim})`);
-    ws.send(JSON.stringify({ type: 'register-control', claim, instance: INSTANCE_ID }));
+    ws.send(JSON.stringify({
+      type: 'register-control', claim, instance: INSTANCE_ID,
+      // A local window names its process: the server reopens it if it dies.
+      app: isRemoteMode ? undefined : { pid: process.pid },
+    }));
     reportControlWindows();
   });
 
@@ -568,10 +582,21 @@ function reportControlWindows() {
   }
 }
 
+/** Tell the server this app is going away on purpose, so it does not reopen the window. */
+function tellServerLeaving(reason) {
+  if (!controlWs || controlWs.readyState !== 1) return;
+  try {
+    controlWs.send(JSON.stringify({ type: 'leaving', reason }));
+  } catch (e) {
+    controlLog(`[control] leaving send failed: ${e.message}`);
+  }
+}
+
 // app.relaunch() doesn't work reliably with renamed Electron binaries on
 // Windows. Spawn a new instance explicitly before quitting.
 function relaunchApp() {
   restarting = true;
+  tellServerLeaving('restart');
   require('child_process').spawn(process.execPath, process.argv.slice(1), {
     detached: true, stdio: 'ignore', cwd: __dirname,
   }).unref();
@@ -849,7 +874,10 @@ function createWindow(opts = {}) {
 
   // Windows is logging off or shutting down: the app is ended without a quit,
   // which is not a crash. (BrowserWindows get this in lib/crash-log.)
-  win.on('session-end', () => crashLog.endRun());
+  win.on('session-end', () => {
+    crashLog.endRun();
+    tellServerLeaving('session-end');
+  });
 
   win.on('closed', () => {
     // Kill sessions belonging to this window unless we're restarting (they survive),

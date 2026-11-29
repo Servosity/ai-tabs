@@ -34,6 +34,8 @@ const projectRootsLib = require('./lib/project-roots');
 const { createRetention, retentionMs, SWEEP_MS } = require('./lib/session-retention');
 const { createAgentState } = require('./lib/agent-state');
 const { createTabStore } = require('./lib/tab-store');
+const appRecovery = require('./lib/app-recovery');
+const { createCrashLog } = require('./lib/crash-log');
 
 const crypto = require('crypto');
 
@@ -52,6 +54,9 @@ const RESOLVED_PROJECTS_ROOT = projectRootsLib.resolveProjectRoots(readRawSettin
 
 // Overridable so tests can spawn a real server without touching the live one.
 const PORT = Number(process.env.AI_TABS_PORT) || 25283;
+// Unset: every interface, so other devices can connect. A test copy sets
+// 127.0.0.1 and stays off the network.
+const BIND_HOST = process.env.AI_TABS_BIND_HOST || undefined;
 
 // Version of the code THIS process actually loaded, captured once at module
 // load. Reading package.json per request reports whatever is on disk, so a
@@ -300,6 +305,62 @@ function statuslineHookArgs(agent) {
   }
 }
 
+// What the server did to recover by itself goes in the same log as crashes.
+const recoveryLog = createCrashLog({
+  file: path.join(__dirname, 'data', 'crash.log'),
+  runsDir: path.join(__dirname, 'data', 'runs'),
+});
+
+// What this running server does without outside help, by the names other
+// tools check on GET /api/version before doing the same thing themselves.
+// A name is listed only when the ability is live in this process.
+const CAN_LAUNCH_APP = appRecovery.canLaunchApp() && !HEADLESS;
+const capabilities = [];
+if (CAN_LAUNCH_APP) capabilities.push('relaunch-window');
+
+// ── Reopening a window that died (lib/app-recovery.js) ──
+const relaunchLimit = appRecovery.createRateLimit();
+let relaunchTimer = null;
+let shuttingDown = false; // Windows is going down, or the server is restarting itself
+
+function localAppConnected() {
+  return [...controlClients].some((c) => c.readyState === 1 && Number.isInteger(c._appPid));
+}
+
+function startApp(reason, extraArgs = []) {
+  const spec = appRecovery.appLaunchSpec({ appDir: __dirname, extraArgs });
+  try {
+    require('child_process').spawn(spec.command, spec.args, spec.options).unref();
+    recoveryLog.record('app-started', reason);
+    return true;
+  } catch (err) {
+    recoveryLog.record('app-start-failed', `${reason}: ${err.message}`);
+    return false;
+  }
+}
+
+/** A local window's connection closed: reopen the window if it died. */
+function windowLost(ws) {
+  if (!CAN_LAUNCH_APP || !Number.isInteger(ws._appPid) || relaunchTimer) return;
+  relaunchTimer = setTimeout(() => {
+    relaunchTimer = null;
+    const blocker = appRecovery.relaunchBlocker({
+      leaving: ws._leaving, pid: ws._appPid, localAppConnected: localAppConnected(),
+      sessions: ptyManager.sessions.size, shuttingDown,
+    });
+    if (blocker) {
+      recoveryLog.record('window-lost', `pid ${ws._appPid} gone, not reopened: ${blocker}`);
+      return;
+    }
+    if (!relaunchLimit.allow()) {
+      recoveryLog.record('window-lost', `pid ${ws._appPid} died, not reopened: ${appRecovery.MAX_RELAUNCHES_PER_HOUR} reopens in the last hour already`);
+      return;
+    }
+    startApp(`the window (pid ${ws._appPid}) died with ${ptyManager.sessions.size} session(s) running`);
+  }, appRecovery.RELAUNCH_DELAY_MS);
+  relaunchTimer.unref();
+}
+
 // The saved tab list: what to reopen when the sessions are gone (lib/tab-store.js).
 const tabStore = createTabStore({ file: TABS_FILE });
 
@@ -317,6 +378,9 @@ const AGENT_SETTLE_MS = Number(process.env.AI_TABS_AGENT_SETTLE_MS || 1500);
 const AGENT_SILENT_START_MS = 20000; // an agent with no hooks never says so: type after this
 const PROMPT_SUBMIT_DELAY_MS = 400; // a fast Enter is read as part of a paste
 const MAX_PROMPT_LENGTH = 2000;
+// What the Enter key sends. A line feed runs a typed command in bash but only
+// moves the cursor in cmd.exe and PowerShell, where the launch then sat unrun.
+const ENTER = '\r';
 const MAX_LAYOUT_TABS = 500; // tabs taken from one tab-layout message
 const PROMPT_FORBIDDEN_RE = /[\r\n\x00-\x08\x0b-\x1f\x7f]/; // one line, no control characters
 
@@ -328,7 +392,7 @@ function sayFirstPrompt(sessionId, delayMs) {
     firstPrompts.delete(sessionId);
     if (!ptyManager.sessions.has(sessionId)) return;
     ptyManager.write(sessionId, pending.prompt);
-    setTimeout(() => ptyManager.write(sessionId, '\r'), PROMPT_SUBMIT_DELAY_MS).unref();
+    setTimeout(() => ptyManager.write(sessionId, ENTER), PROMPT_SUBMIT_DELAY_MS).unref();
   }, delayMs);
   pending.timer.unref();
 }
@@ -624,7 +688,7 @@ app.get('/api/health', (req, res) => {
 // API: app version — the version of the code this process is running, not the
 // version currently sitting in package.json on disk. See APP_VERSION.
 app.get('/api/version', (req, res) => {
-  res.json({ version: APP_VERSION });
+  res.json({ version: APP_VERSION, capabilities });
 });
 
 function serializeAgent(agent) {
@@ -1351,7 +1415,7 @@ function createSession(msg, ws) {
     const typed = commandAgent
       ? commandLaunch.withHookSettings(command, statuslineHookArgs(commandAgent))
       : command;
-    setTimeout(() => ptyManager.write(id, typed + '\n'), 600);
+    setTimeout(() => ptyManager.write(id, typed + ENTER), 600);
   } else if (launchAgent) {
     if (!launchAgent.installed) {
       setTimeout(() => broadcastToSession(id, {
@@ -1370,7 +1434,7 @@ function createSession(msg, ws) {
         permissionProfileId
       ).replace(/\n$/, (launch && launch.resume ? ` ${agents.resumeArgs(launchAgent.id, launch.resume)}` : '')
         + statuslineHookArgs(launchAgent) + '\n');
-      setTimeout(() => ptyManager.write(id, cmd), 600);
+      setTimeout(() => ptyManager.write(id, cmd.replace(/\n$/, ENTER)), 600);
       if (launch && launch.prompt) {
         firstPrompts.set(id, { prompt: launch.prompt, timer: null });
         sayFirstPrompt(id, AGENT_SILENT_START_MS);
@@ -1409,6 +1473,10 @@ wss.on('connection', (ws, req) => {
         controlClients.add(ws);
         retention.setAppConnected(true);
         if (typeof msg.instance === 'string' && msg.instance) ws._instance = msg.instance.slice(0, 64);
+        // A window on this machine names its process, so the server can tell
+        // a window that died from one that only lost its connection. Never
+        // taken from a remote app: nothing it says may start a process here.
+        if (isLocalWs && msg.app && Number.isInteger(msg.app.pid) && msg.app.pid > 0) ws._appPid = msg.app.pid;
         ws._controlLocal = isLocalWs;
         ws._controlAddr = isLocalWs ? 'local' : wsAddr;
 
@@ -1493,7 +1561,21 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
+      case 'leaving': {
+        // The app is going away on purpose (restart, Windows shutting down):
+        // its window must not be reopened.
+        if (!controlClients.has(ws)) break;
+        ws._leaving = typeof msg.reason === 'string' ? msg.reason.slice(0, 32) : 'leaving';
+        if (ws._leaving === 'session-end' && ws._controlLocal) {
+          // Windows ends the shells before the server: the tabs were open.
+          shuttingDown = true;
+          tabStore.freeze();
+        }
+        break;
+      }
+
       case 'release-control': {
+        ws._leaving = 'quit';
         // Sent by an Electron instance on quit. The server decides: transfer
         // control to a surviving peer, or — only for a sole local controller —
         // shut everything down (today's quit-the-app behavior).
@@ -1640,6 +1722,7 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    if (controlClients.has(ws)) windowLost(ws);
     controlClients.delete(ws);
     if (![...controlClients].some((c) => c.readyState === 1)) retention.setAppConnected(false);
     if (ws === controllerClient) {
@@ -1719,7 +1802,7 @@ function startServer() {
         reject(err);
       }
     });
-    server.listen(PORT, () => {
+    server.listen(PORT, BIND_HOST, () => {
       console.log(`ai-tabs running at http://localhost:${PORT}`);
       if (!hasPassword()) {
         console.log('Remote access password not set — open ai-tabs and set one in Settings to enable remote access.');
