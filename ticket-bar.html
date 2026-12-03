@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font: 13px 'Segoe UI', system-ui, sans-serif; background: #16213e; color: #fff; user-select: none; overflow-y: auto; }
+    .row { height: 34px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-left: 5px solid #4a90d9; border-bottom: 1px solid #0006; }
+    .row.important { border-left-color: #fff; background: #b3160c; font-weight: 600; animation: pulse 0.9s ease-in-out infinite alternate; }
+    .row.problem { background: #6b5200; border-left-color: #ffc400; }
+    .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .text small { opacity: 0.8; font-weight: 400; }
+    button { font: inherit; color: #fff; background: #0005; border: 1px solid #fff5; border-radius: 4px; padding: 3px 12px; cursor: pointer; }
+    button:hover { background: #0009; }
+    @keyframes pulse { from { background: #b3160c; } to { background: #e0301f; } }
+  </style>
+</head>
+<body>
+  <script>
+    const MINUTE_MS = 60000;
+    let view = { rows: [], problem: null };
+
+    function button(label, onClick) {
+      const el = document.createElement('button');
+      el.textContent = label;
+      el.addEventListener('click', onClick);
+      return el;
+    }
+
+    function line(className, text, detail) {
+      const el = document.createElement('div');
+      el.className = `row ${className}`;
+      const label = document.createElement('div');
+      label.className = 'text';
+      label.textContent = text;
+      if (detail) {
+        const small = document.createElement('small');
+        small.textContent = `  ${detail}`;
+        label.append(small);
+      }
+      el.append(label);
+      return el;
+    }
+
+    function render() {
+      const lines = [];
+      if (view.problem) lines.push(line('problem', view.problem));
+      for (const row of view.rows) {
+        const minutes = Math.max(0, Math.round((Date.now() - Date.parse(row.received)) / MINUTE_MS));
+        const detail = [row.sender, `waiting ${minutes}m`, row.reason].filter(Boolean).join(' · ');
+        const el = line(row.important ? 'important' : '', row.title, detail);
+        if (row.url) el.append(button('Open', () => window.ticketBar.open(row.ticketId)));
+        el.append(button('Got it', () => window.ticketBar.ack(row.articleIds)));
+        lines.push(el);
+      }
+      document.body.querySelectorAll('.row').forEach((el) => el.remove());
+      document.body.append(...lines);
+    }
+
+    function show(next) { view = next; render(); }
+    window.ticketBar.onView(show);
+    window.ticketBar.getView().then(show);
+    setInterval(render, MINUTE_MS);
+  </script>
+</body>
+</html>

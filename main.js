@@ -48,6 +48,7 @@ const isRemoteMode = !!(remoteServerUrl && remoteServerKey);
 
 // Window size/position memory, one entry per launch target (lib/window-state).
 const windowState = require('./lib/window-state');
+const ticketBarLib = require('./lib/ticket-bar');
 const WINDOW_STATE_FILE = path.join(app.getPath('userData'), 'window-state.json');
 const WINDOW_STATE_KEY = (launchTarget && launchTarget.id) || 'local';
 
@@ -910,6 +911,17 @@ function createWindow(opts = {}) {
   win.contentView.addChildView(tabBarView);
   tabBarView.webContents.loadFile(path.join(__dirname, 'tab-bar.html'));
 
+  // Ticket strip (lib/ticket-bar): zero height, so invisible, until there is an alert.
+  const ticketView = new WebContentsView({
+    webPreferences: {
+      preload: path.join(__dirname, 'ticket-bar-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  win.contentView.addChildView(ticketView);
+  ticketView.webContents.loadFile(path.join(__dirname, 'ticket-bar.html'));
+
   // The constructor's width/height and getBounds() disagree by the frame on
   // Windows, so a remembered size would creep a few pixels per launch; set
   // the outer bounds exactly, in the same terms they were saved in.
@@ -919,7 +931,7 @@ function createWindow(opts = {}) {
   windowState.track(win, WINDOW_STATE_FILE, WINDOW_STATE_KEY);
   if (opts.maximized) win.once('show', () => { if (!win.isDestroyed()) win.maximize(); });
 
-  const state = { win, tabBarView, tabs: [], activeTabId: null, tabBarExpanded: false, _raisedTabId: null };
+  const state = { win, tabBarView, ticketView, tabs: [], activeTabId: null, tabBarExpanded: false, _raisedTabId: null };
   const winId = win.id; // capture before destruction
   windows.set(winId, state);
   reportControlWindows();
@@ -1014,6 +1026,8 @@ function createWindow(opts = {}) {
       }
     }
     windows.delete(winId);
+    // A BaseWindow does not destroy its child views' pages.
+    if (!ticketView.webContents.isDestroyed()) ticketView.webContents.close();
     reportControlWindows();
     // Destroy ghost overlay when last user window closes so app can quit
     if (windows.size === 0 && ghostWin && !ghostWin.isDestroyed()) {
@@ -1026,6 +1040,68 @@ function createWindow(opts = {}) {
   return state;
 }
 
+// The ticket strip and the tabs below it. Only sets bounds, so it never drops
+// keyboard focus the way layoutViews' re-raise does.
+function layoutContent(state) {
+  if (!state.win || state.win.isDestroyed()) return;
+  const { width } = state.win.getContentBounds();
+  const stripHeight = ticketBarLib.heightOf(ticketBar.current());
+  state.ticketView.setVisible(stripHeight > 0);
+  state.ticketView.setBounds({ x: 0, y: TAB_BAR_HEIGHT, width, height: stripHeight });
+  // All tabs get full bounds so xterm gets correct dimensions.
+  const bounds = contentBounds(state);
+  for (const tab of state.tabs) {
+    tab.view.setBounds(bounds);
+  }
+}
+
+function contentBounds(state) {
+  const { width, height } = state.win.getContentBounds();
+  const top = TAB_BAR_HEIGHT + ticketBarLib.heightOf(ticketBar.current());
+  return { x: 0, y: top, width, height: Math.max(0, height - top) };
+}
+
+const ticketBar = ticketBarLib.createTicketBar({
+  onChange: (view, hasNew) => {
+    if (quitting) return;
+    for (const state of windows.values()) {
+      if (state.win.isDestroyed()) continue;
+      layoutContent(state);
+      if (!state.ticketView.webContents.isDestroyed()) state.ticketView.webContents.send('ticket-view', view);
+      if (hasNew && !state.win.isFocused()) state.win.flashFrame(true);
+    }
+  },
+});
+
+function ticketStripState(e) {
+  for (const state of windows.values()) {
+    if (!state.win.isDestroyed() && state.ticketView.webContents.id === e.sender.id) return state;
+  }
+  return null;
+}
+
+function refocusActiveTab(state) {
+  const active = state.tabs.find(t => t.id === state.activeTabId);
+  if (!active || active.view.webContents.isDestroyed()) return;
+  active.view.webContents.focus();
+  active.view.webContents.executeJavaScript('if(window._activateTab)window._activateTab()').catch(() => {});
+}
+
+ipcMain.handle('ticket-view-get', () => ticketBar.current());
+ipcMain.on('ticket-open', (e, ticketId) => {
+  const state = ticketStripState(e);
+  if (!state) return;
+  const url = ticketBar.urlOf(ticketId);
+  if (url) openInBrowser(url);
+  refocusActiveTab(state);
+});
+ipcMain.on('ticket-ack', (e, articleIds) => {
+  const state = ticketStripState(e);
+  if (!state) return;
+  ticketBar.ack(articleIds);
+  refocusActiveTab(state);
+});
+
 function layoutViews(state) {
   if (!state.win || state.win.isDestroyed()) return;
   const { width, height } = state.win.getContentBounds();
@@ -1033,11 +1109,7 @@ function layoutViews(state) {
   const tabBarH = state.tabBarExpanded ? height : TAB_BAR_HEIGHT;
   state.tabBarView.setBounds({ x: 0, y: 0, width, height: tabBarH });
 
-  // All tabs get full bounds so xterm gets correct dimensions.
-  const contentBounds = { x: 0, y: TAB_BAR_HEIGHT, width, height: height - TAB_BAR_HEIGHT };
-  for (const tab of state.tabs) {
-    tab.view.setBounds(contentBounds);
-  }
+  layoutContent(state);
 
   // Raise active tab + tab bar only when the active tab has CHANGED (i.e. tab switch).
   // removeChildView/addChildView forces Electron to repaint but also drops keyboard
@@ -1135,8 +1207,7 @@ function createTab(state, url, title, pinned = false, background = false, muted 
     // tab and tab bar is the main source of focus disruption for background tabs.
     // Instead, just size the new view directly.
     if (!state.win.isDestroyed()) {
-      const { width, height } = state.win.getContentBounds();
-      view.setBounds({ x: 0, y: TAB_BAR_HEIGHT, width, height: height - TAB_BAR_HEIGHT });
+      view.setBounds(contentBounds(state));
     }
     const activeTab = state.tabs.find(t => t.id === state.activeTabId);
     if (activeTab && !activeTab.view.webContents.isDestroyed() && state.win.isFocused()) {
@@ -2200,6 +2271,7 @@ app.whenReady().then(async () => {
   }
 
   createGhostWindow();
+  ticketBar.start();
   const state = createWindow({ ...savedWindowBounds(), show: false });
   createHomeTab(state);
 
