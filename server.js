@@ -306,6 +306,15 @@ function statuslineHookArgs(agent) {
   }
 }
 
+/** A raw claude command wired into the hooks, keeping its own --settings if it has one. */
+function commandWithHooks(command, agent) {
+  const flag = statuslineHookArgs(agent);
+  if (!flag) return command;
+  const dataDir = path.join(__dirname, 'data');
+  const merged = commandLaunch.withMergedSettings(command, ensureHookSettingsFile(dataDir), dataDir);
+  return commandLaunch.withHookSettings(merged, flag);
+}
+
 // What the server did to recover by itself goes in the same log as crashes.
 // (Beside the saved tab list, so a test's temp folder gets both.)
 const recoveryLog = createCrashLog({
@@ -1469,6 +1478,10 @@ function createSession(msg, ws) {
   const extraEnv = { CC_TABS_SESSION_ID: String(nextId), [commandLaunch.TAB_ID_ENV]: String(nextId) };
   if (msg.windowId) extraEnv.CC_TABS_WINDOW_ID = String(msg.windowId);
 
+  // A raw command that starts Claude (open-tab API) is treated like a
+  // registry launch: Claude's env, detection, hooks and status line.
+  const commandAgent = commandLaunch.commandLaunchesClaude(command) ? agents.getAgent('claude') : null;
+
   // Resolve the agent up front so its env vars apply to the PTY itself.
   // A request's command replaces the agent launch, as it always has.
   let launchAgent = null;
@@ -1490,11 +1503,12 @@ function createSession(msg, ws) {
     ));
   }
 
-  // A raw command that starts Claude (open-tab API) gets Claude's
-  // detection and hook settings, like a registry launch.
-  const commandAgent = !launchAgent && commandLaunch.commandLaunchesClaude(command)
-    ? agents.getAgent('claude')
-    : null;
+  if (commandAgent) {
+    Object.assign(extraEnv, agents.resolveLaunchEnv(
+      commandAgent.id,
+      launchOptionsFor(commandAgent.id, msg.cwd || null)
+    ));
+  }
   const detectionAgent = launchAgent || commandAgent;
 
   let created;
@@ -1530,7 +1544,7 @@ function createSession(msg, ws) {
     {
       // Remembered so a UI restart can restore the tab's agent identity
       // (its colored dot) without re-launching anything.
-      agentId: launchAgent ? launchAgent.id : null,
+      agentId: detectionAgent ? detectionAgent.id : null,
     }
     );
   } catch (err) {
@@ -1553,7 +1567,7 @@ function createSession(msg, ws) {
   // A raw command that starts Claude is saved as a Claude tab: its hooks
   // report the session id, so it can come back as a normal agent tab.
   tabStore.add(id, { cwd: msg.cwd || null, agentId: detectionAgent ? detectionAgent.id : null });
-  statusline.register(id, { agent: launchAgent, cwd: msg.cwd || null });
+  statusline.register(id, { agent: detectionAgent, cwd: msg.cwd || null });
   statusline.pushSoon(id);
   // PTY ids restart at 1 per server process: drop any media an earlier
   // process left under this id before its hooks can fire.
@@ -1580,7 +1594,7 @@ function createSession(msg, ws) {
   // Auto-type command if provided (e.g., from open-tab API)
   if (command) {
     const typed = commandAgent
-      ? commandLaunch.withHookSettings(command, statuslineHookArgs(commandAgent))
+      ? commandWithHooks(command, commandAgent)
       : command;
     setTimeout(() => ptyManager.write(id, typed + ENTER), 600);
   } else if (launchAgent) {

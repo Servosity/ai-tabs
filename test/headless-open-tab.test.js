@@ -142,3 +142,18 @@ test('a resume request that cannot work is refused before any tab opens', async 
   }
   assert.strictEqual((await (await api('/api/sessions')).json()).length, before);
 });
+
+test('a raw command that starts claude is a claude tab, like a project click', async (t) => {
+  if (!handle.base) return t.skip('no non-internal IPv4');
+  const cwd = handle.tmpDir.replace(/\\/g, '/');
+  // Recognised as launching claude, but a comment to the shell: nothing runs.
+  const comment = process.platform === 'win32' ? 'rem' : '#';
+  for (const [command, expected] of [[`${comment} ; claude`, 'claude'], ['echo plain', null]]) {
+    const posted = await postOpenTab({ cwd, command });
+    const { sessionId } = await (await api(`/api/requests/${posted.body.requestId}/status`)).json();
+    const listed = (await (await api('/api/sessions')).json()).find((s) => s.id === sessionId);
+    assert.strictEqual(listed.agentId, expected, command);
+    await api(`/api/sessions/${sessionId}/kill`, { method: 'POST' });
+  }
+  await new Promise((r) => setTimeout(r, 500)); // Windows: let the shells let go of their cwd
+});

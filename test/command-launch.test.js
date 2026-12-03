@@ -1,10 +1,14 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const {
   parseTabSessionId,
   commandLaunchesClaude,
   withHookSettings,
+  withMergedSettings,
 } = require('../lib/command-launch');
 
 // The exact shape an external orchestrator sends to /api/open-tab.
@@ -44,4 +48,32 @@ test('a command that already passes --settings, or no flag, is left alone', () =
   assert.equal(withHookSettings(own, ' --settings "a.json"'), own);
   assert.equal(withHookSettings(ORCHESTRATOR_COMMAND, ''), ORCHESTRATOR_COMMAND);
   assert.equal(withHookSettings('npm test', ' --settings "a.json"'), 'npm test');
+});
+
+test("a command's own --settings file is merged with the hook settings", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-tabs-merge-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (name, data) => {
+    const file = path.join(dir, name).replace(/\\/g, '/');
+    fs.writeFileSync(file, JSON.stringify(data));
+    return file;
+  };
+  const own = write('own.json', { permissions: { allow: ['Read'] }, hooks: { Stop: ['theirs'] } });
+  const hooks = write('hooks.json', { statusLine: { command: 'fwd' }, hooks: { Stop: ['ours'], Start: ['s'] } });
+
+  const out = withMergedSettings(`cd x && claude --settings '${own}' --model opus -- 'go --settings z'`, hooks, dir);
+  const file = out.match(/--settings "([^"]+)"/)[1];
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
+    statusLine: { command: 'fwd' },
+    permissions: { allow: ['Read'] },
+    hooks: { Stop: ['theirs', 'ours'], Start: ['s'] },
+  });
+  assert.equal(out, `cd x && claude --settings "${file}" --model opus -- 'go --settings z'`);
+
+  for (const untouched of [
+    ORCHESTRATOR_COMMAND,
+    "claude -- 'use --settings own.json'",
+    `claude --settings '${dir}/missing.json'`,
+    'npm test',
+  ]) assert.equal(withMergedSettings(untouched, hooks, dir), untouched);
 });
