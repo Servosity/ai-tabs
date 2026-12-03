@@ -1088,12 +1088,12 @@ function refocusActiveTab(state) {
 }
 
 ipcMain.handle('ticket-view-get', () => ticketBar.current());
-ipcMain.on('ticket-open', (e, ticketId) => {
+ipcMain.on('ticket-open', async (e, ticketId) => {
   const state = ticketStripState(e);
   if (!state) return;
-  const url = ticketBar.urlOf(ticketId);
+  refocusActiveTab(state); // first: afterwards it would take the focus back from Chrome
+  const url = await ticketBar.focusZammad(ticketId);
   if (url) openInBrowser(url);
-  refocusActiveTab(state);
 });
 ipcMain.on('ticket-ack', (e, articleIds) => {
   const state = ticketStripState(e);

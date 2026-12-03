@@ -54,3 +54,23 @@ test('reports changes once, and marks a newer email on the same ticket as new', 
   await bar.refresh();
   assert.deepEqual(changes, [true, true, false]);
 });
+
+for (const [result, url, problem] of [
+  ['focused', null, null],
+  ['no_tab', 'https://servosity.zammad.com/#ticket/zoom/1', null],
+  ['busy', null, null],
+  ['behind', null, 'Could not bring the Zammad tab forward'],
+  ['error', null, 'Could not bring the Zammad tab forward'],
+]) {
+  test(`Open when the notifier says ${result}`, async () => {
+    const fetchFn = async (to) => ({
+      ok: true, json: async () => (to.endsWith('/open') ? { result } : reply([alert()])),
+    });
+    const bar = createTicketBar({ onChange() {}, fetchFn, installed: () => true });
+    await bar.refresh();
+    assert.equal(await bar.focusZammad(1), url);
+    assert.equal(bar.current().problem, problem);
+    await bar.refresh();
+    assert.equal(bar.current().problem, null);
+  });
+}
