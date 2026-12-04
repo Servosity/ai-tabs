@@ -3,7 +3,7 @@ const assert = require('node:assert');
 
 const {
   HIGHLIGHT_LIMIT, NO_RESULTS_TEXT,
-  decorationColors, searchOptions, formatMatchCount, isFindShortcut,
+  decorationColors, searchOptions, formatMatchCount, isFindShortcut, opensSearchBar,
 } = require('../public/term-search');
 
 test('formatMatchCount: empty query shows nothing', () => {
@@ -53,4 +53,11 @@ test('isFindShortcut: Ctrl+F and Cmd+F only, no Shift/Alt, keydown only', () => 
   assert.strictEqual(isFindShortcut({ type: 'keyup', key: 'f', ctrlKey: true }), false);
   assert.strictEqual(isFindShortcut({ type: 'keydown', key: 'g', ctrlKey: true }), false);
   assert.strictEqual(isFindShortcut(null), false);
+});
+
+test('opensSearchBar: only over the scrollback; an app on the alternate screen gets Ctrl+F', () => {
+  const ctrlF = { type: 'keydown', key: 'f', ctrlKey: true };
+  assert.strictEqual(opensSearchBar(ctrlF, 'normal'), true);
+  assert.strictEqual(opensSearchBar(ctrlF, 'alternate'), false);
+  assert.strictEqual(opensSearchBar({ type: 'keydown', key: 'g', ctrlKey: true }, 'normal'), false);
 });

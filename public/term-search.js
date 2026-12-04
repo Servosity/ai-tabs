@@ -17,6 +17,7 @@
   // addon-search stops counting past this many matches and reports -1.
   const HIGHLIGHT_LIMIT = 1000;
   const NO_RESULTS_TEXT = 'No results';
+  const ALTERNATE_BUFFER = 'alternate';
 
   /** Colours for match decorations, derived from the tab's theme preset. */
   function decorationColors(colors) {
@@ -62,6 +63,16 @@
     if (!event || event.type !== 'keydown') return false;
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return false;
     return typeof event.key === 'string' && event.key.toLowerCase() === 'f';
+  }
+
+  /**
+   * True when Ctrl+F should open the bar. An app on the alternate screen
+   * (Claude Code fullscreen: Ctrl+O then / searches its transcript) leaves
+   * no scrollback to search, so the key goes to it instead.
+   * @param {string} bufferType term.buffer.active.type
+   */
+  function opensSearchBar(event, bufferType) {
+    return bufferType !== ALTERNATE_BUFFER && isFindShortcut(event);
   }
 
   /**
@@ -184,7 +195,7 @@
 
   return {
     HIGHLIGHT_LIMIT, NO_RESULTS_TEXT,
-    decorationColors, searchOptions, formatMatchCount, isFindShortcut,
+    decorationColors, searchOptions, formatMatchCount, isFindShortcut, opensSearchBar,
     createSearchBar,
   };
 });

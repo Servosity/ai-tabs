@@ -1496,7 +1496,7 @@ function createSession(msg, ws) {
       console.warn(`[agents] Unknown agent '${requestedId}' — falling back to '${launchAgent.id}'`);
     }
     // Base env plus any enabled launch options (Settings default,
-    // overridden per project) — e.g. Claude's native-scrollback mode.
+    // overridden per project) — e.g. Claude Code's fullscreen mode.
     Object.assign(extraEnv, agents.resolveLaunchEnv(
       launchAgent.id,
       launchOptionsFor(launchAgent.id, msg.cwd || null)

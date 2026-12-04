@@ -693,7 +693,7 @@
         // Catch Ctrl+F even when focus is outside xterm (e.g. after a click on
         // the status line) so the bar always opens instead of the browser's find.
         document.addEventListener('keydown', (e) => {
-          if (searchBar && TermSearch.isFindShortcut(e)) {
+          if (searchBar && TermSearch.opensSearchBar(e, term.buffer.active.type)) {
             e.preventDefault();
             searchBar.open();
           }
@@ -1118,7 +1118,7 @@
 
           // Ctrl+F opens the search bar (document capture listener above)
           // and must never reach the PTY as \x06.
-          if (searchBar && TermSearch.isFindShortcut(event)) return false;
+          if (searchBar && TermSearch.opensSearchBar(event, term.buffer.active.type)) return false;
 
           if (event.key === 'Enter' && event.shiftKey) {
             event.preventDefault();
