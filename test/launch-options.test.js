@@ -72,8 +72,8 @@ test('serializeAgent exposes launch option labels but not their env', () => {
   assert.ok(s.launchOptions[0].label.toLowerCase().includes('fullscreen'));
 });
 
-test('DEFAULT_SETTINGS: Claude Code runs fullscreen by default', () => {
-  assert.deepStrictEqual(DEFAULT_SETTINGS.agentLaunchOptions, { claude: { fullscreen: true } });
+test('DEFAULT_SETTINGS: Claude Code runs the classic view by default (inline images, copy boxes)', () => {
+  assert.deepStrictEqual(DEFAULT_SETTINGS.agentLaunchOptions, { claude: { fullscreen: false } });
 });
 
 test('project overrides: set/get/clear round-trip, inherit by default', () => {
@@ -118,10 +118,10 @@ test('effectiveLaunchOptions: project override beats the Settings default', () =
 test('end to end: Settings default + project override → PTY env', () => {
   const defaults = DEFAULT_SETTINGS.agentLaunchOptions.claude;
   const inherit = agents.resolveLaunchEnv('claude', projectAgents.effectiveLaunchOptions(defaults, {}));
-  assert.strictEqual(inherit.CLAUDE_CODE_NO_FLICKER, '1');
+  assert.strictEqual('CLAUDE_CODE_NO_FLICKER' in inherit, false);
   const overridden = agents.resolveLaunchEnv(
     'claude',
-    projectAgents.effectiveLaunchOptions(defaults, { fullscreen: false })
+    projectAgents.effectiveLaunchOptions(defaults, { fullscreen: true })
   );
-  assert.strictEqual('CLAUDE_CODE_NO_FLICKER' in overridden, false);
+  assert.strictEqual(overridden.CLAUDE_CODE_NO_FLICKER, '1');
 });

@@ -1581,7 +1581,7 @@ function createSession(msg, ws) {
     restoreAsked.delete(launch.resume);
   }
   if (ws) {
-    ws.send(JSON.stringify({ type: 'created', sessionId: id, boot: BOOT_ID }));
+    ws.send(JSON.stringify({ type: 'created', sessionId: id, boot: BOOT_ID, agentId: detectionAgent ? detectionAgent.id : null }));
     ws.send(JSON.stringify(ownerMessage(id)));
   }
   notifySessionsChanged();

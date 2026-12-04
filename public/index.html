@@ -533,6 +533,7 @@
   <script src="/xterm/lib/addon-search/addon-search.js"></script>
   <script src="/term-search.js"></script>
   <script src="/osc52.js"></script>
+  <script src="/input-click.js"></script>
   <script src="/term-links.js"></script>
   <script src="/term-gpu.js"></script>
   <script src="/sl-rate-limits.js"></script>
@@ -590,6 +591,10 @@
 
       const container = document.getElementById('terminal');
       const launchAgentId = params.get('agent') || (params.get('claude') === '1' ? 'claude' : '');
+      const CLAUDE_AGENT_ID = 'claude';
+      // The agent running in this tab, as the server reports it on create and
+      // attach (a tab can also start one by command).
+      let tabAgentId = launchAgentId || null;
       const agentArgs = params.get('agentArgs') || params.get('claudeArgs') || '';
       const agentBypass = params.get('agentBypass') === '1';
 
@@ -921,6 +926,12 @@
         // smart right-click copies it instead of pasting. Shift+drag still
         // makes an xterm selection.
         const appCopy = Osc52.createAppCopy();
+        // A click in the message being typed moves Claude Code's cursor there
+        // (its classic view leaves the mouse to us): public/input-click.js.
+        InputClick.install({
+          term, element: container, send: (keys) => sendData(keys),
+          enabled: () => tabAgentId === CLAUDE_AGENT_ID,
+        });
         Osc52.install(term, (text) => { appCopy.copied(text); return writeClipboard(text); }, ccDebugLog);
         container.addEventListener('mousedown', (e) => { if (e.button === 0) appCopy.clear(); }, true);
         container.addEventListener('keydown', () => appCopy.clear(), true);
@@ -1444,6 +1455,7 @@
               case 'created':
                 serverBoot = msg.boot || null;
                 sessionId = msg.sessionId;
+                if (msg.agentId) tabAgentId = msg.agentId;
                 window._sessionId = sessionId;
                 rememberSession();
                 reconnectAttempt = 0;
@@ -1452,6 +1464,7 @@
               case 'attached':
                 serverBoot = msg.boot || null;
                 sessionId = msg.sessionId;
+                if (msg.info && msg.info.agentId) tabAgentId = msg.info.agentId;
                 window._sessionId = sessionId;
                 rememberSession();
                 reconnectAttempt = 0;
