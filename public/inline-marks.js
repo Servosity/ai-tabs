@@ -78,11 +78,23 @@
       return rows;
     }
 
+    /** The rows' text as findBlocks compares it, so a redraw of the same text matches. */
+    function rowsText(start, count) {
+      const b = term.buffer.normal;
+      let text = '';
+      for (let r = start; r < start + count; r++) {
+        const line = b.getLine(r);
+        if (line) text += line.translateToString(true);
+      }
+      return match.normalize(text);
+    }
+
     // ── Copy boxes ──
     function drawBox(item, range) {
       const marker = markerAt(range.start);
       if (!marker) return null;
-      const mark = overlay.add({ marker, x: 0, width: term.cols, height: range.end - range.start + 1 });
+      const height = range.end - range.start + 1;
+      const mark = overlay.add({ marker, x: 0, width: term.cols, height });
       if (!mark) { marker.dispose(); return null; }
       let timer = null;
       const node = mark.element;
@@ -100,7 +112,40 @@
         timer = setTimeout(() => { tag.textContent = 'copy'; node.classList.remove('im-copied'); }, COPIED_MS);
         focusTerminal();
       });
-      return { marker, mark };
+      return { marker, mark, height, text: rowsText(range.start, height), exposed: true };
+    }
+
+    /**
+     * A box is anchored by its first row only, so when the agent clears or
+     * redraws the screen under a block whose top is in scrollback (a long
+     * one, at a compaction), the box would hang over whatever is drawn there
+     * next, the input box included, and take its clicks. After each write,
+     * a box with rows on screen (now or at the last look: the same write may
+     * have scrolled it away) whose text changed comes off; its snippet goes
+     * back to pending, to be drawn again wherever its block still is.
+     */
+    function dropOverwrittenBoxes() {
+      if (!boxes.size || term.buffer.active.type !== 'normal') return;
+      const baseY = term.buffer.normal.baseY;
+      for (const [id, list] of boxes) {
+        let changed = false;
+        const keep = list.filter((box) => {
+          if (!live(box.marker)) return false;
+          const exposed = box.marker.line + box.height > baseY;
+          if (!exposed && !box.exposed) return true;
+          box.exposed = exposed;
+          if (rowsText(box.marker.line, box.height) === box.text) return true;
+          box.mark.dispose();
+          box.marker.dispose();
+          changed = true;
+          return false;
+        });
+        boxes.set(id, keep);
+        if (changed) {
+          log('inline-marks', `copy box for ${id} overwritten, rescanning`);
+          pending.set(id, Date.now());
+        }
+      }
     }
 
     function placeSnippets(rows, list) {
@@ -294,7 +339,11 @@
       scanTimer = setTimeout(() => scan(full), SCAN_DEBOUNCE_MS);
     }
     // New output may be the block a pending snippet is waiting for.
-    term.onWriteParsed(() => { gaps.dropOverwritten(); if (pending.size) scheduleScan(false); });
+    term.onWriteParsed(() => {
+      gaps.dropOverwritten();
+      dropOverwrittenBoxes();
+      if (pending.size) scheduleScan(false);
+    });
     // An image line scrolling into scrollback can now get its rows.
     term.onScroll(() => { if (gaps.waiting) scheduleScan(false); });
     // A width change re-wraps rows: redraw everything at the new positions.

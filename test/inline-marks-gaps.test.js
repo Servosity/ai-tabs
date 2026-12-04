@@ -76,7 +76,7 @@ async function agentTerminal({ scrollback = 10000 } = {}) {
   }
   let imageCount = 0;
   const agent = {
-    term, write, say,
+    term, write, say, marks,
     lines: (n) => say(Array.from({ length: n }, (_, i) => `● line ${i}`)),
     async read() {
       const id = `i${++imageCount}`;
@@ -304,4 +304,26 @@ test('with a full scrollback, an image keeps its one gap when output moves it be
   await pause(SCAN_WAIT_MS);
   assertUnderReadLines(agent, 1);
   assert.equal(blankRows(agent.term), before);
+});
+
+test('a copy box comes off a code block the agent clears away (a compaction redraw)', async () => {
+  const agent = await agentTerminal();
+  // Taller than the screen: its first row, which anchors the box, is in
+  // scrollback, out of reach of a screen clear.
+  const code = Array.from({ length: ROWS + 10 }, (_, i) => `step ${i}: do thing ${i}`);
+  await agent.lines(10);
+  await agent.say(code.map((l) => `  ${l}`));
+  agent.marks.pushSnippet({ id: 'c1', kind: 'code', text: code.join('\n') });
+  await pause(SCAN_WAIT_MS);
+  assert.equal(chips.size, 1, 'the box is drawn over the block');
+  await agent.lines(3);
+  await pause(SCAN_WAIT_MS);
+  assert.equal(chips.size, 1, 'more output under the block leaves the box on it');
+  // Clear the screen the way Claude Code does on Windows (no scrollback
+  // clear) and draw a shorter screen: the input box now sits on rows the
+  // box still covers.
+  const after = Array.from({ length: 12 }, (_, i) => `● compacted ${i}`);
+  await agent.write(`\x1b[2J\x1b[0f${after.join('\r\n')}`);
+  await pause(SCAN_WAIT_MS);
+  assert.equal(chips.size, 0, 'no box is left over the new text');
 });
