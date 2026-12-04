@@ -234,6 +234,8 @@ Plain shells and agents with no resume support are not reopened. A deliberate qu
 
 `GET /api/version` returns a `capabilities` array naming what the running server does by itself: `relaunch-window`, `restore-tabs`, `apply-update`. `GET /api/tabs` shows the saved list. `POST /api/open-tab` accepts `agent` with `resume` (that agent's own session id) and an optional one-line `prompt`, and opens a normal agent tab on that session.
 
+Every tab's `CC_TABS_WINDOW_ID` names the tab itself (`tab-<id>`), not the window it started in. A script in that tab sends it back as `windowId`, and the new tab opens in whatever window the calling tab is in at that moment, even after it was dragged to another window. A numeric `sessionId` naming a live tab works the same way; a non-numeric one (an orchestrator's UUID) is ignored for routing.
+
 ## Port
 
 ai-tabs runs on port **25283** ("CLAUD" on a phone keypad). Change it in `server.js` if needed.

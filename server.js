@@ -22,7 +22,9 @@ const { trashDirSync } = require('./lib/trash');
 const { createNotificationRouter } = require('./lib/notification-bridge');
 const { createAttentionRouter } = require('./lib/attention-hook');
 const commandLaunch = require('./lib/command-launch');
-const { pickOpenTabTarget, openTabClaimStatus } = require('./lib/open-tab-routing');
+const {
+  pickOpenTabTarget, openTabClaimStatus, resolveCallerWindowId, tabWindowToken,
+} = require('./lib/open-tab-routing');
 const { createTabOwners, normalizeClient } = require('./lib/tab-owners');
 const { MediaStore, MediaManager, createMediaRouter } = require('./lib/media');
 const { authMiddleware, authenticateWs, hasPassword, setPassword, verifyPassword, isLocalhost, hostGuard, originGuard } = require('./lib/auth');
@@ -1124,12 +1126,8 @@ function parseLaunchRequest(agentId, { resume, prompt }) {
 function openTab({ cwd, command, title, background, claude, agent, resume, prompt, muted, pinned, windowId, sessionId: callerSessionId } = {}) {
   if (restartingForUpdate) return { status: 503, error: RESTARTING_ERROR };
 
-  // Resolve windowId: prefer the session's current window (tracks tab moves)
-  let resolvedWindowId = windowId;
-  if (callerSessionId != null) {
-    const current = sessionWindows.get(parseInt(callerSessionId, 10));
-    if (current != null) resolvedWindowId = current;
-  }
+  // The caller's CURRENT window: tabs move between windows after launch.
+  const resolvedWindowId = resolveCallerWindowId({ callerSessionId, windowId, sessionWindows });
   serverDebugLog(`[open-tab] callerSid=${callerSessionId} windowId=${windowId} resolved=${resolvedWindowId} background=${background} map=${JSON.stringify([...sessionWindows])}`);
 
   let agentId = null;
@@ -1476,7 +1474,9 @@ function createSession(msg, ws) {
   // Orchestrators may re-export CC_TABS_SESSION_ID (some put a
   // UUID there), so hooks route by AI_TABS_TAB_ID, which only we set.
   const extraEnv = { CC_TABS_SESSION_ID: String(nextId), [commandLaunch.TAB_ID_ENV]: String(nextId) };
-  if (msg.windowId) extraEnv.CC_TABS_WINDOW_ID = String(msg.windowId);
+  // Names this tab, not the window it starts in, so the server resolves it
+  // to wherever the tab is when the caller asks (it may be dragged away).
+  extraEnv.CC_TABS_WINDOW_ID = tabWindowToken(nextId);
 
   // A raw command that starts Claude (open-tab API) is treated like a
   // registry launch: Claude's env, detection, hooks and status line.

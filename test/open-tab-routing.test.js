@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const {
   rebaseOpenTabUrl, pickOpenTabTarget, resolveOpenTabWindow, openTabClaimStatus,
+  resolveCallerWindowId, tabWindowToken,
 } = require('../lib/open-tab-routing');
 
 const SERVER_URL = 'http://localhost:25283/?cwd=C%3A%2Fsrc%2Ffrontline&command=echo+probe&requestId=r1&agent=codex';
@@ -38,6 +39,33 @@ test('a key param in the message is dropped — the client adds its own', () => 
 test('a URL with no query rebases to the bare base', () => {
   assert.strictEqual(rebaseOpenTabUrl('http://localhost:25283/', 'http://10.0.0.2:25283'), 'http://10.0.0.2:25283/');
   assert.strictEqual(rebaseOpenTabUrl(undefined, 'http://10.0.0.2:25283'), 'http://10.0.0.2:25283/');
+});
+
+// ── The caller's current window ──
+
+// Tab 5 started in window 1 and was dragged to window 2; tab 3 is in window 7.
+const SESSION_WINDOWS = new Map([[5, '2'], [3, '7']]);
+const callerWindow = (callerSessionId, windowId) =>
+  resolveCallerWindowId({ callerSessionId, windowId, sessionWindows: SESSION_WINDOWS });
+
+test('open-tab goes to the window the calling tab is in now, not where it started', () => {
+  const cases = [
+    // [what the caller sent, expected window]
+    [{ windowId: tabWindowToken(5) }, '2'], // the tab token in its env
+    // An orchestrator sends its child's UUID as sessionId: the token still
+    // decides, and "3efc…" is never read as tab 3.
+    [{ sessionId: '3efc79b8-13eb-46bb-af46-e7c4e3c3d838', windowId: tabWindowToken(5) }, '2'],
+    [{ sessionId: '3efc79b8-13eb-46bb-af46-e7c4e3c3d838', windowId: '1' }, '1'],
+    [{ sessionId: '3efc79b8-13eb-46bb-af46-e7c4e3c3d838' }, null],
+    [{ sessionId: '5', windowId: '1' }, '2'], // a tab started before tokens
+    [{ sessionId: 5 }, '2'],
+    [{ windowId: tabWindowToken(99) }, null], // the calling tab is gone
+    [{ sessionId: '99', windowId: '1' }, '1'],
+    [{}, null],
+  ];
+  for (const [sent, expected] of cases) {
+    assert.strictEqual(callerWindow(sent.sessionId, sent.windowId), expected, JSON.stringify(sent));
+  }
 });
 
 // ── Server-side target choice ──
