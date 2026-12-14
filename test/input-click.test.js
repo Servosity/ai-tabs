@@ -52,3 +52,22 @@ test('moveTo sends rows first, then columns from where the caret settled', async
   assert.equal(await InputClick.moveTo(term, { row: 3, col: 6 }, send), true);
   assert.deepEqual(sent, ['\x1b[A\x1b[A', '\x1b[D'.repeat(7)]);
 });
+
+// Claude Code shows its suggested next message dimmed in the empty box, and
+// Right types it out: a click there must not press Right.
+test('a click on suggested text sends no keys; typed text before a dimmed hint still takes the click', async () => {
+  const keysFor = async (rows, caretCol, click) => {
+    const term = new Terminal({ cols: COLS, rows: 10, allowProposedApi: true });
+    const screen = [RULE, ...rows, RULE].join('\r\n');
+    await new Promise((resolve) => term.write(`${screen}\x1b[2;${caretCol + 1}H`, resolve));
+    const sent = [];
+    const target = InputClick.targetFor(term, click.row, click.col);
+    if (target) await InputClick.moveTo(term, target, (keys) => sent.push(keys));
+    return sent.join('');
+  };
+  const dim = (text) => `\x1b[2m${text}\x1b[22m`;
+  assert.equal(await keysFor([`❯ ${dim('fix the quoted commas')}`], 2, { row: 1, col: 20 }), '');
+  assert.equal(await keysFor([`❯ \x1b[7mf\x1b[27m${dim('ix the quoted commas')}`], 2, { row: 1, col: 20 }), '', 'a drawn caret on its first letter');
+  assert.equal(await keysFor([`❯ ${dim('fix the quoted')}`, `  ${dim('commas')}`], 2, { row: 2, col: 5 }), '', 'its second row');
+  assert.equal(await keysFor([`❯ /model ${dim('[name]')}`], 2, { row: 1, col: 12 }), '\x1b[C'.repeat(7), 'to the end of what is typed');
+});
