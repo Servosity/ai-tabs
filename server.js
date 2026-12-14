@@ -1953,6 +1953,8 @@ process.on('SIGINT', () => {
   process.exit(0);
 });
 
+const VERSION_TIMEOUT_MS = 3 * 1000;
+
 /**
  * Version of the server already listening on PORT, or null if it can't be
  * reached or is too old to report one. Used to detect a server left running
@@ -1961,7 +1963,9 @@ process.on('SIGINT', () => {
  */
 async function runningServerVersion() {
   try {
-    const res = await fetch(`http://localhost:${PORT}/api/version`);
+    // Bounded: a server that holds the port but never replies must not keep
+    // this process waiting; it exits so its starter can tell.
+    const res = await fetch(`http://localhost:${PORT}/api/version`, { signal: AbortSignal.timeout(VERSION_TIMEOUT_MS) });
     if (!res.ok) return null;
     return (await res.json()).version || null;
   } catch {
@@ -2032,6 +2036,7 @@ if (require.main === module) {
     if (HEADLESS) restorePendingTabs();
   }).catch((err) => {
     console.error('Failed to start server:', err);
+    recoveryLog.record('server-listen-failed', err);
     process.exit(1);
   });
 }
