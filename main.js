@@ -8,6 +8,8 @@ const fs = require('fs');
 const { THEME_PRESETS, DEFAULT_SETTINGS, deepMerge } = require('./lib/theme-presets');
 const agents = require('./lib/agents');
 const { waitForRemoteHealth } = require('./lib/remote-health');
+const { startServer, launchServer } = require('./lib/server-start');
+const { createServerStatus } = require('./lib/server-status-window');
 const { rebaseOpenTabUrl, resolveOpenTabWindow } = require('./lib/open-tab-routing');
 const { checkForUpdate, applyUpdate } = require('./lib/auto-update');
 const { shouldNotify, describeAttention, createDesktopNotifier } = require('./lib/desktop-notify');
@@ -23,6 +25,8 @@ const LAYOUT_REPORT_DELAY_MS = 1000;
 const TERMINAL_URL_RE = /[?&](cwd|sessionId)=/;
 // A dead local server is started again, but not in a tight loop.
 const SERVER_RESPAWN_MIN_GAP_MS = 15 * 1000;
+// How long a server is given to say which version it is.
+const VERSION_TIMEOUT_MS = 3 * 1000;
 const APP_ICON = path.join(__dirname, 'ai-tabs.ico');
 const SETTINGS_FILE = path.join(__dirname, 'data', 'settings.json');
 
@@ -299,16 +303,36 @@ function apiFetch(url, init = {}) {
  * If a server is already running (EADDRINUSE), the spawned child exits cleanly.
  */
 function spawnServerProcess() {
-  try {
-    const child = require('child_process').spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-      detached: true,
-      stdio: 'ignore',
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-    });
-    child.unref();
-  } catch (err) {
-    console.error(`[server] could not start: ${err.message}`);
-  }
+  const child = require('child_process').spawn(process.execPath, [path.join(__dirname, 'server.js')], {
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  });
+  child.unref();
+  return child;
+}
+
+// Shown only when the server is slow to start (lib/server-status-window.js).
+const serverStatus = createServerStatus({
+  BrowserWindow, getTheme: getThemeData, icon: APP_ICON, onQuit: () => app.quit(),
+});
+const quitSignal = new AbortController(); // aborted once the app is quitting
+
+/**
+ * Start the local server and wait until it answers, however long that takes
+ * (lib/server-start.js). False when the user quit instead.
+ */
+async function bringUpLocalServer() {
+  const up = await startServer({
+    url: `http://localhost:${PORT}`,
+    spawnServer: spawnServerProcess,
+    fetchImpl: fetch,
+    log: crashLog.record,
+    onStatus: serverStatus.show,
+    signal: quitSignal.signal,
+  });
+  serverStatus.hide();
+  return up !== null;
 }
 
 async function startExpressServer() {
@@ -320,17 +344,7 @@ async function startExpressServer() {
     return waitForRemoteHealth(remoteServerUrl, apiFetch);
   }
 
-  spawnServerProcess();
-
-  // Wait up to 5 s for the server to respond
-  for (let i = 0; i < 50; i++) {
-    try {
-      const res = await fetch(`http://localhost:${PORT}/api/health`);
-      if (res.ok) return warnIfServerIsStale();
-    } catch {}
-    await new Promise(r => setTimeout(r, 100));
-  }
-  throw new Error('Server did not start within 5 seconds');
+  if (await bringUpLocalServer()) await warnIfServerIsStale();
 }
 
 /**
@@ -350,7 +364,7 @@ async function warnIfServerIsStale() {
 
   let theirs = null;
   try {
-    const res = await fetch(`http://localhost:${PORT}/api/version`);
+    const res = await fetch(`http://localhost:${PORT}/api/version`, { signal: AbortSignal.timeout(VERSION_TIMEOUT_MS) });
     if (res.ok) theirs = (await res.json()).version || null;
   } catch {
     return;
@@ -381,7 +395,6 @@ async function warnIfServerIsStale() {
  * once the new server answers, so callers can carry on immediately.
  */
 async function restartBackgroundServer() {
-  const { spawn } = require('child_process');
   const pids = await pidsListeningOnPort();
   for (const pid of pids) {
     try {
@@ -393,26 +406,7 @@ async function restartBackgroundServer() {
 
   // Give the port a moment to free up before rebinding it.
   await new Promise(r => setTimeout(r, 500));
-  try {
-    const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-      detached: true,
-      stdio: 'ignore',
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-    });
-    child.unref();
-  } catch (error) {
-    console.error(`[server] restart failed: ${error.message}`);
-    return;
-  }
-
-  for (let i = 0; i < 50; i++) {
-    try {
-      const res = await fetch(`http://localhost:${PORT}/api/health`);
-      if (res.ok) return;
-    } catch {}
-    await new Promise(r => setTimeout(r, 100));
-  }
-  console.error('[server] restarted server did not come up within 5 seconds');
+  await bringUpLocalServer();
 }
 
 /** PIDs with a LISTENING socket on PORT, newest first. Empty if none found. */
@@ -652,7 +646,7 @@ function respawnServer() {
   if (Date.now() - lastServerRespawn < SERVER_RESPAWN_MIN_GAP_MS) return;
   lastServerRespawn = Date.now();
   crashLog.record('server-lost', 'the local server stopped answering: starting it again');
-  spawnServerProcess();
+  launchServer({ spawnServer: spawnServerProcess, log: crashLog.record, now: () => performance.now() });
 }
 
 /** Tell the server this app is going away on purpose, so it does not reopen the window. */
@@ -2257,23 +2251,21 @@ app.whenReady().then(async () => {
   try {
     await startExpressServer();
   } catch (err) {
-    console.error('Failed to start server:', err);
-    if (isRemoteMode) {
-      // Never clear the binding: a transient network failure must not silently
-      // convert this into a local install. The picker stays up showing the
-      // reason, and this process survives because launchTarget is set.
-      openPicker(remoteFailureDetail(err));
-      return;
-    }
-    dialog.showErrorBox('ai-tabs could not start', err.message);
-    app.quit();
+    // Remote mode only: the local server is waited for until it answers.
+    // Never clear the binding: a transient network failure must not silently
+    // convert this into a local install. The picker stays up showing the
+    // reason, and this process survives because launchTarget is set.
+    console.error('Failed to reach server:', err);
+    openPicker(remoteFailureDetail(err));
     return;
   }
+  if (quitting) return; // the user quit while the server was starting
 
   createGhostWindow();
   ticketBar.start();
   const state = createWindow({ ...savedWindowBounds(), show: false });
   createHomeTab(state);
+  serverStatus.destroy();
 
   // Show window once tab bar is painted (local file, near-instant)
   state.tabBarView.webContents.once('did-finish-load', () => {
@@ -2298,6 +2290,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', (e) => {
   if (quitting) return; // re-entry after async shutdown — let it through
   quitting = true;
+  quitSignal.abort();
   unregisterShortcuts();
   if (ghostWin && !ghostWin.isDestroyed()) { ghostWin.destroy(); ghostWin = null; }
 
