@@ -131,6 +131,100 @@ test('an unreadable or foreign file restores nothing', () => {
   assert.equal(readSnapshot(file), null);
 });
 
+/**
+ * The real file system, remembering what was never flushed. powerCut() does
+ * what the machine dying does to such a file on NTFS: the name and the size
+ * are there, the contents are zeros.
+ */
+function diskThatLosesPower() {
+  const unflushed = new Set();
+  return {
+    ...fs,
+    writeFileSync(file, text, opts) {
+      fs.writeFileSync(file, text, opts);
+      if (opts && opts.flush) unflushed.delete(file); else unflushed.add(file);
+    },
+    renameSync(from, to) {
+      fs.renameSync(from, to);
+      if (unflushed.delete(from)) unflushed.add(to); else unflushed.delete(to);
+    },
+    powerCut() {
+      for (const file of unflushed) fs.writeFileSync(file, Buffer.alloc(fs.statSync(file).size));
+    },
+  };
+}
+
+test('the list survives the power going out right after a save', () => {
+  const { file } = setup();
+  const disk = diskThatLosesPower();
+  const store = createTabStore({ file, now: () => T0, disk });
+  store.begin(canResume);
+  threeTabs(store);
+  store.flush();
+  disk.powerCut();
+  const next = createTabStore({ file, now: () => T0 }).begin(canResume);
+  assert.deepEqual(next.pending.map((t) => t.agentSessionId), [SID_A, SID_B]);
+  assert.equal(next.problem, null);
+});
+
+test('a damaged list falls back to the one saved before it, and says so', () => {
+  for (const damage of [(f) => fs.writeFileSync(f, Buffer.alloc(900)), (f) => fs.writeFileSync(f, ''), (f) => fs.rmSync(f)]) {
+    const { file, make, store } = setup();
+    threeTabs(store);
+    store.flush();
+    store.closed(3);
+    damage(file);
+    const { pending, problem } = make().begin(canResume);
+    assert.deepEqual(pending.map((t) => t.agentSessionId), [SID_A, SID_B]);
+    assert.ok(problem);
+    damage(file); // the damaged list must not have pushed the good copy out
+    assert.deepEqual(make().begin(canResume).pending.map((t) => t.agentSessionId), [SID_A, SID_B]);
+  }
+});
+
+test('a previous copy that cannot be replaced for a moment neither stops a save nor ends the copies', () => {
+  const { file } = setup();
+  let locked = false;
+  const disk = {
+    ...fs,
+    renameSync(from, to) {
+      if (locked && from === file) throw new Error('EPERM');
+      fs.renameSync(from, to);
+    },
+  };
+  const store = createTabStore({ file, now: () => T0, disk });
+  store.begin(canResume);
+  threeTabs(store);
+  locked = true; // a virus scanner holding the file
+  store.flush();
+  assert.equal(readSnapshot(file).tabs.length, 3);
+  locked = false;
+  store.flush();
+  fs.writeFileSync(file, '');
+  assert.equal(createTabStore({ file, now: () => T0 }).begin(canResume).pending.length, 2);
+});
+
+test('after a deliberate quit nothing is reopened, even if the emptied list is damaged', () => {
+  const { make, store } = setup();
+  threeTabs(store);
+  store.flush();
+  store.clear();
+  const { pending, problem } = make().begin(canResume);
+  assert.deepEqual([pending, problem], [[], null]);
+
+  const quit = setup();
+  threeTabs(quit.store);
+  quit.store.flush();
+  quit.store.clear();
+  fs.writeFileSync(quit.file, '');
+  assert.deepEqual(quit.make().begin(canResume).pending, []);
+});
+
+test('the first start ever has no list, which is not a problem', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-tabs-tab-store-')), 'tabs.json');
+  assert.deepEqual(createTabStore({ file }).begin(canResume), { pending: [], planned: false, problem: null });
+});
+
 // ── The server keeping the list ──
 
 function fakePty(t) {

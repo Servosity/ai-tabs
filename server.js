@@ -2027,7 +2027,8 @@ if (require.main === module) {
     // This process owns the port: take over the saved tab list. What the last
     // run left open (it died, the machine restarted, or it restarted itself
     // for an update) is reopened as soon as there is an app to open it in.
-    const { pending, planned } = tabStore.begin((agentId, id) => !!agents.resumeArgs(agentId, id));
+    const { pending, planned, problem } = tabStore.begin((agentId, id) => !!agents.resumeArgs(agentId, id));
+    if (problem) recoveryLog.record('tab-list-damaged', `${TABS_FILE}: ${problem}`);
     if (pending.length > 0) {
       recoveryLog.record('restore-planned', `${pending.length} saved tab(s) to reopen${planned ? ' after a planned restart' : ''}`);
     }
