@@ -49,9 +49,28 @@
     return top < 0 || bottom < 0 ? null : { top, bottom };
   }
 
+  /**
+   * The column where text nobody typed begins on a row, or -1. Claude Code
+   * draws its suggested message and its argument hints dimmed in the box, and
+   * may draw its caret (inverse) on their first letter. Right at the end of
+   * the typed text accepts a suggestion, so no click may reach into one.
+   */
+  function suggestionStart(buffer, row) {
+    const line = buffer.getLine(row);
+    if (!line) return -1;
+    for (let x = PROMPT_INDENT; x < line.length; x++) {
+      const cell = line.getCell(x);
+      if (!cell.getChars().trim() || !cell.isDim()) continue;
+      const drawnCaret = x > PROMPT_INDENT && line.getCell(x - 1).isInverse();
+      return drawnCaret ? x - 1 : x;
+    }
+    return -1;
+  }
+
   /** The column a click on `row` lands on: within the typed text, never on the "❯ " prefix. */
   function clampColumn(buffer, row, col) {
-    const end = rowText(buffer, row).length;
+    const suggested = suggestionStart(buffer, row);
+    const end = suggested < 0 ? rowText(buffer, row).length : suggested;
     return Math.max(PROMPT_INDENT, Math.min(col, Math.max(PROMPT_INDENT, end)));
   }
 
@@ -90,6 +109,8 @@
     if (term.modes && term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== 'none') return null;
     const box = inputBox(b, caret(term).row);
     if (!box || row < box.top || row > box.bottom) return null;
+    // A further row of a wrapped suggestion has no typed text to go to.
+    if (row !== caret(term).row && suggestionStart(b, row) === PROMPT_INDENT) return null;
     return { row, col: clampColumn(b, row, col) };
   }
 
