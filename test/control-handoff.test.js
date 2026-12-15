@@ -192,6 +192,30 @@ test('release-control with a peer connected transfers control, no shutdown', asy
   assert.ok(res.ok);
 });
 
+test('a second launch finds the window already showing this server and brings it forward', async () => {
+  const show = (pid) => fetch(`http://127.0.0.1:${handle.port}/api/local-app/show`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pid }),
+  }).then((r) => r.json());
+  assert.deepStrictEqual(await show(222), { shown: false }, 'no window yet: the launch goes ahead');
+
+  const first = controlClient('local', { app: { pid: 111 } });
+  await first.registered;
+  assert.deepStrictEqual(await show(111), { shown: false }, 'a window never finds itself');
+  const answer = show(222);
+  const asked = await first.waitFor('show-window');
+  first.send({ type: 'window-shown', id: asked.id, ok: true });
+  assert.deepStrictEqual(await answer, { shown: true, pid: 111 });
+  first.messages.length = 0;
+  const unanswered = show(222); // a hung window never says it came forward
+  await first.waitFor('show-window');
+  assert.deepStrictEqual(await unanswered, { shown: false }, 'the new launch opens after all');
+
+  first.send({ type: 'leaving', reason: 'restart' }); // relaunchApp starting its replacement
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepStrictEqual(await show(222), { shown: false }, 'a window on its way out does not stop its replacement');
+  first.ws.close();
+});
+
 test('sole local controller releasing gets shutdown:true and the server exits', async (t) => {
   if (!handle.base) return t.skip('no non-internal IPv4');
   // dedicated server — this one dies
