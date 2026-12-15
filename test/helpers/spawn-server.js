@@ -68,9 +68,29 @@ async function startTestServer(opts = {}) {
   return { base, port, ownIp, child, tmpDir, password: PASSWORD };
 }
 
+// A session closed just before the server is stopped can still be ending
+// (lib/process-tree.js reads its tree first, about a second), and its shell
+// holds the folder open until it has gone.
+const RM_RETRY_FOR_MS = 15 * 1000;
+const RM_RETRY_EVERY_MS = 250;
+const RM_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY']);
+
+function removeTmpDir(dir) {
+  const deadline = Date.now() + RM_RETRY_FOR_MS;
+  for (;;) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (!RM_RETRY_CODES.has(err.code) || Date.now() > deadline) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RM_RETRY_EVERY_MS);
+    }
+  }
+}
+
 function stopTestServer(handle) {
   if (handle?.child) handle.child.kill();
-  if (handle?.tmpDir) fs.rmSync(handle.tmpDir, { recursive: true, force: true });
+  if (handle?.tmpDir) removeTmpDir(handle.tmpDir);
 }
 
 module.exports = { startTestServer, stopTestServer, PASSWORD };

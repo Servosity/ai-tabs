@@ -4,21 +4,21 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const os = require('node:os');
 const { server, connect } = require('./helpers/ws-harness');
+const { useFakePty } = require('./helpers/fake-pty');
 
 const JEFF = { id: 'c-jeff', name: 'Jeff' };
 const AL = { id: 'c-al', name: 'Alaister' };
 
 function fakePty(t) {
-  const originalSpawn = server.ptyManager.spawn;
   const pty = { writes: [], resizes: [] };
-  server.ptyManager.spawn = () => ({
+  const restorePty = useFakePty(server, () => ({
     pid: 4242,
     write: (d) => pty.writes.push(d),
     resize: (c, r) => pty.resizes.push([c, r]),
     kill() {}, onData() {}, onExit() {},
-  });
+  }));
   t.after(() => {
-    server.ptyManager.spawn = originalSpawn;
+    restorePty();
     server.ptyManager.sessions.clear();
   });
   return pty;

@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createTabStore, tabsToRestore, readSnapshot, ENDED_GRACE_MS } = require('../lib/tab-store');
 const { server, connect } = require('./helpers/ws-harness');
+const { useFakePty } = require('./helpers/fake-pty');
 
 const SID_A = '3e4f1a2b-0000-4000-8000-00000000000a';
 const SID_B = '3e4f1a2b-0000-4000-8000-00000000000b';
@@ -228,13 +229,12 @@ test('the first start ever has no list, which is not a problem', () => {
 // ── The server keeping the list ──
 
 function fakePty(t) {
-  const originalSpawn = server.ptyManager.spawn;
   const exits = [];
-  server.ptyManager.spawn = () => ({
+  const restorePty = useFakePty(server, () => ({
     pid: 4242, write() {}, resize() {}, kill() {}, onData() {}, onExit(fn) { exits.push(fn); },
-  });
+  }));
   t.after(() => {
-    server.ptyManager.spawn = originalSpawn;
+    restorePty();
     for (const id of [...server.ptyManager.sessions.keys()]) server.tabStore.closed(id);
     server.ptyManager.sessions.clear();
   });
