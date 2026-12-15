@@ -35,6 +35,7 @@ const { StatuslineManager, ensureHookSettingsFile } = require('./lib/statusline'
 const projectRootsLib = require('./lib/project-roots');
 const { createRetention, retentionMs, SWEEP_MS } = require('./lib/session-retention');
 const { createAgentState } = require('./lib/agent-state');
+const { createReadyTyper } = require('./lib/type-when-ready');
 const { createTabStore } = require('./lib/tab-store');
 const appRecovery = require('./lib/app-recovery');
 const updateRestart = require('./lib/update-restart');
@@ -477,6 +478,8 @@ const MAX_PROMPT_LENGTH = 2000;
 // What the Enter key sends. A line feed runs a typed command in bash but only
 // moves the cursor in cmd.exe and PowerShell, where the launch then sat unrun.
 const ENTER = '\r';
+// A command for a new tab's shell, typed once the shell is ready (lib/type-when-ready.js).
+const readyTyper = createReadyTyper({ write: (id, text) => ptyManager.write(id, text) });
 const MAX_LAYOUT_TABS = 500; // tabs taken from one tab-layout message
 const PROMPT_FORBIDDEN_RE = /[\r\n\x00-\x08\x0b-\x1f\x7f]/; // one line, no control characters
 
@@ -991,6 +994,17 @@ function shutdownServer() {
   server.close();
   setTimeout(() => process.exit(0), 300);
 }
+
+// API: a window started for this server while another on this machine already
+// shows it asks that one to come forward instead of opening a second copy of
+// every tab (main.js, at start). Answers whether one did.
+app.post('/api/local-app/show', (req, res) => {
+  const pid = req.body && Number.isInteger(req.body.pid) ? req.body.pid : null;
+  const other = [...controlClients].find((c) => c.readyState === 1 && Number.isInteger(c._appPid) && c._appPid !== pid);
+  if (!other) return res.json({ shown: false });
+  other.send(JSON.stringify({ type: 'show-window' }));
+  res.json({ shown: true, pid: other._appPid });
+});
 
 app.post('/api/shutdown', (req, res) => {
   res.json({ ok: true });
@@ -1517,6 +1531,7 @@ function createSession(msg, ws) {
     msg.cwd || null,
     (data) => {
       lastOutputAt.set(id, Date.now());
+      readyTyper.output(id, data);
       broadcastToSession(id, { type: 'data', data });
     },
     (exitCode) => {
@@ -1525,6 +1540,7 @@ function createSession(msg, ws) {
       sessionInstances.delete(id);
       tabStore.ended(id);
       lastOutputAt.delete(id);
+      readyTyper.end(id);
       agentState.forget(id);
       const unsaid = firstPrompts.get(id);
       if (unsaid) { clearTimeout(unsaid.timer); firstPrompts.delete(id); }
@@ -1596,7 +1612,7 @@ function createSession(msg, ws) {
     const typed = commandAgent
       ? commandWithHooks(command, commandAgent)
       : command;
-    setTimeout(() => ptyManager.write(id, typed + ENTER), 600);
+    readyTyper.type(id, typed + ENTER);
   } else if (launchAgent) {
     if (!launchAgent.installed) {
       setTimeout(() => broadcastToSession(id, {
@@ -1615,7 +1631,7 @@ function createSession(msg, ws) {
         permissionProfileId
       ).replace(/\n$/, (launch && launch.resume ? ` ${agents.resumeArgs(launchAgent.id, launch.resume)}` : '')
         + statuslineHookArgs(launchAgent) + '\n');
-      setTimeout(() => ptyManager.write(id, cmd.replace(/\n$/, ENTER)), 600);
+      readyTyper.type(id, cmd.replace(/\n$/, ENTER));
       if (launch && launch.prompt) {
         const giveUp = setTimeout(() => firstPrompts.delete(id), PROMPT_GIVE_UP_MS);
         giveUp.unref();
