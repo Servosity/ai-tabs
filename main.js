@@ -2230,6 +2230,30 @@ ipcMain.handle('picker-open', () => { openPicker(); return { ok: true }; });
 
 // ── App lifecycle ──
 
+// ── Self-check ── process count and GPU memory, to crash.log, with a warning
+// when either keeps growing (lib/resource-watch.js).
+function watchOwnResources() {
+  require('./lib/resource-watch').watchResources({
+    metrics: () => app.getAppMetrics(),
+    counts: () => {
+      let tabs = 0;
+      for (const state of windows.values()) tabs += state.tabs.length;
+      return { windows: windows.size, tabs };
+    },
+    record: (event, detail) => crashLog.record(event, detail),
+    warn: (problem) => {
+      const body = problem.kind === 'gpu-growth'
+        ? `${problem.detail}. It should level off at a few hundred MB.`
+        : `${problem.detail}. A closed tab may have left its page behind.`;
+      try {
+        new Notification({ title: 'ai-tabs is using more than it should', body, icon: APP_ICON }).show();
+      } catch (e) {
+        console.warn(`[resources] ${problem.detail}: ${e && e.message}`);
+      }
+    },
+  });
+}
+
 app.whenReady().then(async () => {
   migrateLegacyData();
   servers.seedServersFile(SERVERS_FILE, SETTINGS_FILE);
@@ -2278,6 +2302,7 @@ app.whenReady().then(async () => {
   }, 2000);
 
   registerShortcutsIfFocused();
+  watchOwnResources();
   // Favorites or session-reconnect happen via onControlReady once the control
   // WebSocket handshake completes — avoids a startup race with the server.
   connectControlWs();
