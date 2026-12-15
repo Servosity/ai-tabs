@@ -9,7 +9,8 @@
  * to the clicked column, clamped to the text on that row.
  *
  * caretAfterBackslash() tells the page when Enter must be sent as Claude
- * Code's submit key, so a message can end in a backslash.
+ * Code's submit key, so a message can end in a backslash. createRenamer()
+ * names the Claude Code session after its tab (/rename), once nothing is typed.
  *
  * Usage (index.html, terminal mode):
  *   InputClick.install({ term, element: container, send: sendData, enabled: () => isClaudeTab });
@@ -197,5 +198,49 @@
   // trailing backslash included, or queues it while a turn is running, as Enter would.
   const SUBMIT_KEYS = '\x18\r';
 
-  return { inputBox, clampColumn, charsBetween, targetFor, moveTo, install, caretAfterBackslash, PROMPT_INDENT, SUBMIT_KEYS };
+  /** Nothing typed in Claude Code's input box (a dimmed suggestion doesn't count). */
+  function inputEmpty(term) {
+    const b = term.buffer.active;
+    if (b.type !== 'normal') return false;
+    const { row, col } = caret(term);
+    const box = inputBox(b, row);
+    if (!box || box.top !== row || box.bottom !== row || col !== PROMPT_INDENT) return false;
+    return rowText(b, row).startsWith(PROMPT_CHAR) && clampColumn(b, row, Infinity) === PROMPT_INDENT;
+  }
+
+  const PROMPT_CHAR = '❯';
+  const RENAME_RETRY_MS = 1000;   // how often to look for an empty input box
+  const RENAME_SUBMIT_MS = 150;   // between typing the command and Enter, as a person would
+  const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]+/g;
+
+  /**
+   * Names the Claude Code session after its tab, so Remote Control (the phone
+   * app) shows the same name: types `/rename <title>` as soon as the input box
+   * is empty, never into something being typed. A newer title replaces one
+   * still waiting.
+   */
+  function createRenamer({ term, send, setTimer = setTimeout, clearTimer = clearTimeout }) {
+    let pending = null;
+    let timer = null;
+    function attempt() {
+      timer = null;
+      if (pending === null) return;
+      if (!inputEmpty(term)) { timer = setTimer(attempt, RENAME_RETRY_MS); return; }
+      const title = pending;
+      pending = null;
+      send(`/rename ${title}`);
+      setTimer(() => send('\r'), RENAME_SUBMIT_MS);
+    }
+    return {
+      rename(title) {
+        const clean = String(title || '').replace(CONTROL_CHARS_RE, ' ').trim();
+        if (!clean) return;
+        pending = clean;
+        if (timer) clearTimer(timer);
+        attempt();
+      },
+    };
+  }
+
+  return { inputBox, clampColumn, charsBetween, targetFor, moveTo, install, caretAfterBackslash, inputEmpty, createRenamer, PROMPT_INDENT, SUBMIT_KEYS, RENAME_RETRY_MS };
 });

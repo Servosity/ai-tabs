@@ -587,6 +587,7 @@ function connectControlWs() {
               if (sid !== wantedSid) return;
               tab.customTitle = trimmed || null;
               sendTabsUpdate(state);
+              renameAgentSession(tab, trimmed);
             }).catch(() => {});
           }
         }
@@ -1680,6 +1681,18 @@ ipcMain.on('tab-mute', (e, id) => {
   sendTabsUpdate(state);
 });
 
+/**
+ * Give the tab's agent session the tab's new name (Claude Code's /rename, typed
+ * by the tab's page once its input box is empty: public/input-click.js).
+ * Clearing a tab's name leaves the session's name alone.
+ */
+function renameAgentSession(tab, title) {
+  if (!title || tab.view.webContents.isDestroyed()) return;
+  tab.view.webContents
+    .executeJavaScript(`window._renameAgentSession && window._renameAgentSession(${JSON.stringify(title)})`)
+    .catch(() => {});
+}
+
 ipcMain.on('tab-rename', (e, id, newTitle) => {
   const state = findTabWindow(id);
   if (!state) return;
@@ -1688,6 +1701,7 @@ ipcMain.on('tab-rename', (e, id, newTitle) => {
   const trimmed = typeof newTitle === 'string' ? newTitle.trim() : '';
   tab.customTitle = trimmed || null;
   sendTabsUpdate(state);
+  renameAgentSession(tab, trimmed);
 });
 
 ipcMain.on('tab-pin', (e, id) => {

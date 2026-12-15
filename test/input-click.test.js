@@ -84,3 +84,25 @@ test('Enter is sent as submit only when the caret follows a backslash in the inp
   assert.equal(await at(box('❯ abc'), 2, 5), false, 'no backslash');
   assert.equal(await at(box('❯ abc'), 0, 10), false, 'output above the box ends in one, caret there');
 });
+
+test('a renamed tab names its Claude session once nothing is typed, newest name winning', async () => {
+  const term = new Terminal({ cols: COLS, rows: 10, allowProposedApi: true });
+  const draw = (text) => new Promise((resolve) => term.write(`\x1b[2J\x1b[H${['● out', RULE, text, RULE].join('\r\n')}\x1b[3;${text.length + 1}H`, resolve));
+  const timers = [];
+  const sent = [];
+  const renamer = InputClick.createRenamer({
+    term, send: (keys) => sent.push(keys),
+    setTimer: (fn) => { timers.push(fn); return timers.length; }, clearTimer: () => {},
+  });
+  const tick = () => timers.splice(0).forEach((fn) => fn());
+
+  await draw('❯ half a messa');
+  renamer.rename('first');
+  renamer.rename('Fix\nbackups ');
+  tick();
+  assert.deepEqual(sent, [], 'nothing typed into a message in progress');
+  await draw('❯ ');
+  tick();
+  tick();
+  assert.deepEqual(sent, ['/rename Fix backups', '\r'], 'the newest name, once, then Enter');
+});

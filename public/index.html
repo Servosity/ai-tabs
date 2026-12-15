@@ -932,6 +932,12 @@
           term, element: container, send: (keys) => sendData(keys),
           enabled: () => tabAgentId === CLAUDE_AGENT_ID,
         });
+        // A tab renamed in ai-tabs names its Claude Code session too, so Remote
+        // Control shows the same name (main.js calls this on rename).
+        const sessionRenamer = InputClick.createRenamer({ term, send: (keys) => sendData(keys) });
+        window._renameAgentSession = (title) => {
+          if (tabAgentId === CLAUDE_AGENT_ID) sessionRenamer.rename(title);
+        };
         Osc52.install(term, (text) => { appCopy.copied(text); return writeClipboard(text); }, ccDebugLog);
         container.addEventListener('mousedown', (e) => { if (e.button === 0) appCopy.clear(); }, true);
         container.addEventListener('keydown', () => appCopy.clear(), true);
