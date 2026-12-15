@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { server, connect } = require('./helpers/ws-harness');
+const { useFakePty } = require('./helpers/fake-pty');
 
 test('create in a missing folder answers an error instead of crashing', (t) => {
   const originalSpawn = server.ptyManager.spawn;
@@ -36,13 +37,12 @@ test('a spawn that throws answers an error instead of crashing', (t) => {
 });
 
 test('a create message cannot carry its own command', async (t) => {
-  const originalSpawn = server.ptyManager.spawn;
   const writes = [];
-  server.ptyManager.spawn = () => ({
+  const restorePty = useFakePty(server, () => ({
     pid: 4242, write: (d) => writes.push(d), resize() {}, kill() {}, onData() {}, onExit() {},
-  });
+  }));
   t.after(() => {
-    server.ptyManager.spawn = originalSpawn;
+    restorePty();
     server.ptyManager.sessions.clear();
   });
 

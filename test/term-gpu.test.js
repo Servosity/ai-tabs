@@ -9,7 +9,21 @@ function fixture({ active = true, failCreate = false } = {}) {
   let clock = 0;
   const timers = [];
   const addons = [];
-  const term = { loaded: [], loadAddon(a) { this.loaded.push(a); } };
+  // Loading an addon adds its WebGL canvas and a 2D link-layer canvas, as the
+  // real one does; a context counts as released once loseContext is called.
+  const canvases = [];
+  const contexts = [];
+  const term = {
+    loaded: [],
+    element: { querySelectorAll: () => canvases.slice() },
+    loadAddon(a) {
+      this.loaded.push(a);
+      const gl = { lost: false, getExtension: (n) => (n === 'WEBGL_lose_context' ? { loseContext: () => { gl.lost = true; } } : null) };
+      contexts.push(gl);
+      canvases.push({ getContext: (kind) => (kind === 'webgl2' ? gl : null) });
+      canvases.push({ getContext: () => null });
+    },
+  };
   const gpu = createGpuRenderer({
     term,
     active,
@@ -36,7 +50,11 @@ function fixture({ active = true, failCreate = false } = {}) {
       t.fn();
     }
   }
-  return { gpu, term, addons, timers, advance, live: () => addons.filter(a => !a.disposed) };
+  return {
+    gpu, term, addons, timers, advance, contexts,
+    live: () => addons.filter(a => !a.disposed),
+    heldContexts: () => contexts.filter(gl => !gl.lost).length,
+  };
 }
 
 test('an on-screen tab starts on WebGL, a background tab does not', () => {
@@ -54,6 +72,19 @@ test('a tab going behind another one gives up its context, and gets one back whe
   f.gpu.activate();
   assert.strictEqual(f.gpu.usingWebgl, true);
   assert.strictEqual(f.live().length, 1);
+});
+
+// dispose() alone left each old context alive in the GPU process: one more
+// framebuffer and glyph atlas per tab switch.
+test('a tab going behind releases its WebGL context, so switching does not pile them up', () => {
+  const f = fixture();
+  for (let i = 0; i < 20; i++) {
+    f.gpu.deactivate();
+    assert.strictEqual(f.heldContexts(), 0);
+    f.gpu.activate();
+  }
+  assert.strictEqual(f.contexts.length, 21);
+  assert.strictEqual(f.heldContexts(), 1);
 });
 
 test('activating twice does not stack two WebGL addons', () => {

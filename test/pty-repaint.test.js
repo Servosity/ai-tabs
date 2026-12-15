@@ -109,7 +109,8 @@ test('forceRepaint is a no-op for an unknown session', () => {
 
 test('a session that died mid-nudge does not throw on restore', async () => {
   const resizes = [];
-  const mgr = new PtyManager({ spawn: fakeSpawn(resizes) });
+  // pid 4242 is fake: the tree kill must not reach a real process.
+  const mgr = new PtyManager({ spawn: fakeSpawn(resizes), endTree: (shell, close) => close() });
   const { id } = mgr.create('/tmp', () => {}, () => {}, () => {}, 120, 30);
 
   mgr.forceRepaint(id);

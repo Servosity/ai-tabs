@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const os = require('node:os');
 const { createRetention, retentionMs, DEFAULT_RETENTION_HOURS, REATTACH_GRACE_MS } = require('../lib/session-retention');
 const { server, connect } = require('./helpers/ws-harness');
+const { useFakePty } = require('./helpers/fake-pty');
 
 const HOUR = 60 * 60 * 1000;
 const PERIOD = DEFAULT_RETENTION_HOURS * HOUR;
@@ -33,10 +34,9 @@ test('nothing is due while no app is connected, or before a returning app had ti
 });
 
 function fakePty(t) {
-  const originalSpawn = server.ptyManager.spawn;
-  server.ptyManager.spawn = () => ({ pid: 4242, write() {}, resize() {}, kill() {}, onData() {}, onExit() {} });
+  const restorePty = useFakePty(server, () => ({ pid: 4242, write() {}, resize() {}, kill() {}, onData() {}, onExit() {} }));
   t.after(() => {
-    server.ptyManager.spawn = originalSpawn;
+    restorePty();
     server.ptyManager.sessions.clear();
   });
 }

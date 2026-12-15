@@ -71,3 +71,38 @@ test('a click on suggested text sends no keys; typed text before a dimmed hint s
   assert.equal(await keysFor([`❯ ${dim('fix the quoted')}`, `  ${dim('commas')}`], 2, { row: 2, col: 5 }), '', 'its second row');
   assert.equal(await keysFor([`❯ /model ${dim('[name]')}`], 2, { row: 1, col: 12 }), '\x1b[C'.repeat(7), 'to the end of what is typed');
 });
+
+test('Enter is sent as submit only when the caret follows a backslash in the input box', async () => {
+  const at = async (screen, row, col) => {
+    const term = new Terminal({ cols: COLS, rows: 10, allowProposedApi: true });
+    await new Promise((resolve) => term.write(`${screen.join('\r\n')}\x1b[${row + 1};${col + 1}H`, resolve));
+    return InputClick.caretAfterBackslash(term);
+  };
+  const box = (text) => ['● output \\', RULE, text, RULE, '  status'];
+  assert.equal(await at(box('❯ fix C:\\'), 2, 9), true, 'trailing backslash');
+  assert.equal(await at(box('❯ a\\b'), 2, 5), false, 'caret not right after it');
+  assert.equal(await at(box('❯ abc'), 2, 5), false, 'no backslash');
+  assert.equal(await at(box('❯ abc'), 0, 10), false, 'output above the box ends in one, caret there');
+});
+
+test('a renamed tab names its Claude session once nothing is typed, newest name winning', async () => {
+  const term = new Terminal({ cols: COLS, rows: 10, allowProposedApi: true });
+  const draw = (text) => new Promise((resolve) => term.write(`\x1b[2J\x1b[H${['● out', RULE, text, RULE].join('\r\n')}\x1b[3;${text.length + 1}H`, resolve));
+  const timers = [];
+  const sent = [];
+  const renamer = InputClick.createRenamer({
+    term, send: (keys) => sent.push(keys),
+    setTimer: (fn) => { timers.push(fn); return timers.length; }, clearTimer: () => {},
+  });
+  const tick = () => timers.splice(0).forEach((fn) => fn());
+
+  await draw('❯ half a messa');
+  renamer.rename('first');
+  renamer.rename('Fix\nbackups ');
+  tick();
+  assert.deepEqual(sent, [], 'nothing typed into a message in progress');
+  await draw('❯ ');
+  tick();
+  tick();
+  assert.deepEqual(sent, ['/rename Fix backups', '\r'], 'the newest name, once, then Enter');
+});

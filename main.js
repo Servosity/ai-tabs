@@ -587,6 +587,7 @@ function connectControlWs() {
               if (sid !== wantedSid) return;
               tab.customTitle = trimmed || null;
               sendTabsUpdate(state);
+              renameAgentSession(tab, trimmed);
             }).catch(() => {});
           }
         }
@@ -1680,6 +1681,18 @@ ipcMain.on('tab-mute', (e, id) => {
   sendTabsUpdate(state);
 });
 
+/**
+ * Give the tab's agent session the tab's new name (Claude Code's /rename, typed
+ * by the tab's page once its input box is empty: public/input-click.js).
+ * Clearing a tab's name leaves the session's name alone.
+ */
+function renameAgentSession(tab, title) {
+  if (!title || tab.view.webContents.isDestroyed()) return;
+  tab.view.webContents
+    .executeJavaScript(`window._renameAgentSession && window._renameAgentSession(${JSON.stringify(title)})`)
+    .catch(() => {});
+}
+
 ipcMain.on('tab-rename', (e, id, newTitle) => {
   const state = findTabWindow(id);
   if (!state) return;
@@ -1688,6 +1701,7 @@ ipcMain.on('tab-rename', (e, id, newTitle) => {
   const trimmed = typeof newTitle === 'string' ? newTitle.trim() : '';
   tab.customTitle = trimmed || null;
   sendTabsUpdate(state);
+  renameAgentSession(tab, trimmed);
 });
 
 ipcMain.on('tab-pin', (e, id) => {
@@ -2230,6 +2244,30 @@ ipcMain.handle('picker-open', () => { openPicker(); return { ok: true }; });
 
 // ── App lifecycle ──
 
+// ── Self-check ── process count and GPU memory, to crash.log, with a warning
+// when either keeps growing (lib/resource-watch.js).
+function watchOwnResources() {
+  require('./lib/resource-watch').watchResources({
+    metrics: () => app.getAppMetrics(),
+    counts: () => {
+      let tabs = 0;
+      for (const state of windows.values()) tabs += state.tabs.length;
+      return { windows: windows.size, tabs };
+    },
+    record: (event, detail) => crashLog.record(event, detail),
+    warn: (problem) => {
+      const body = problem.kind === 'gpu-growth'
+        ? `${problem.detail}. It should level off at a few hundred MB.`
+        : `${problem.detail}. A closed tab may have left its page behind.`;
+      try {
+        new Notification({ title: 'ai-tabs is using more than it should', body, icon: APP_ICON }).show();
+      } catch (e) {
+        console.warn(`[resources] ${problem.detail}: ${e && e.message}`);
+      }
+    },
+  });
+}
+
 app.whenReady().then(async () => {
   migrateLegacyData();
   servers.seedServersFile(SERVERS_FILE, SETTINGS_FILE);
@@ -2278,6 +2316,7 @@ app.whenReady().then(async () => {
   }, 2000);
 
   registerShortcutsIfFocused();
+  watchOwnResources();
   // Favorites or session-reconnect happen via onControlReady once the control
   // WebSocket handshake completes — avoids a startup race with the server.
   connectControlWs();
