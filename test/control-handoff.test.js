@@ -192,6 +192,20 @@ test('release-control with a peer connected transfers control, no shutdown', asy
   assert.ok(res.ok);
 });
 
+test('a second launch finds the window already showing this server and brings it forward', async () => {
+  const show = (pid) => fetch(`http://127.0.0.1:${handle.port}/api/local-app/show`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pid }),
+  }).then((r) => r.json());
+  assert.deepStrictEqual(await show(222), { shown: false }, 'no window yet: the launch goes ahead');
+
+  const first = controlClient('local', { app: { pid: 111 } });
+  await first.registered;
+  assert.deepStrictEqual(await show(111), { shown: false }, 'a window never finds itself');
+  assert.deepStrictEqual(await show(222), { shown: true, pid: 111 });
+  await first.waitFor('show-window');
+  first.ws.close();
+});
+
 test('sole local controller releasing gets shutdown:true and the server exits', async (t) => {
   if (!handle.base) return t.skip('no non-internal IPv4');
   // dedicated server — this one dies

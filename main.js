@@ -69,6 +69,8 @@ const PORT = Number(process.env.AI_TABS_PORT) || 25283;
 // Started by the server after the window died (lib/app-recovery.js), not by
 // a person: nobody is there to answer a question.
 const RECOVERED = process.argv.includes('--recovered');
+// How long a start waits to learn whether another window already shows its server.
+const DUPLICATE_CHECK_TIMEOUT_MS = 3000;
 
 let BASE_URL = isRemoteMode ? remoteServerUrl : `http://localhost:${PORT}`;
 
@@ -515,6 +517,17 @@ function connectControlWs() {
         isController = true;
         promoteToController(msg.sessions || []);
         break;
+
+      case 'show-window': {
+        // Another launch for this server found this window and closed itself.
+        const state = [...windows.values()].find((w) => !w.win.isDestroyed());
+        if (state && !state.win.isDestroyed()) {
+          if (state.win.isMinimized()) state.win.restore();
+          state.win.show();
+          state.win.focus();
+        }
+        break;
+      }
 
       case 'control-revoked':
         // No lock: this window keeps working; only the slot moved.
@@ -2268,6 +2281,26 @@ function watchOwnResources() {
   });
 }
 
+/**
+ * A second launch for the local server (the Startup shortcut while you have
+ * already opened ai-tabs, a double click) would open every tab again in a
+ * second window, each with its own page and GPU process. Ask the server to
+ * bring the window that already shows it forward instead. True when it did.
+ */
+async function anotherWindowShown() {
+  if (isRemoteMode || RECOVERED) return false;
+  try {
+    const res = await fetch(`${BASE_URL}/api/local-app/show`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid: process.pid }), signal: AbortSignal.timeout(DUPLICATE_CHECK_TIMEOUT_MS),
+    });
+    return res.ok && (await res.json()).shown === true;
+  } catch (err) {
+    console.warn(`[launch] could not ask for another window: ${err.message}`);
+    return false;
+  }
+}
+
 app.whenReady().then(async () => {
   migrateLegacyData();
   servers.seedServersFile(SERVERS_FILE, SETTINGS_FILE);
@@ -2298,6 +2331,11 @@ app.whenReady().then(async () => {
     return;
   }
   if (quitting) return; // the user quit while the server was starting
+  if (await anotherWindowShown()) {
+    crashLog.record('duplicate-launch', 'a window on this machine already shows this server: brought it forward instead');
+    app.quit();
+    return;
+  }
 
   createGhostWindow();
   ticketBar.start();
