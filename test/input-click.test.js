@@ -71,3 +71,16 @@ test('a click on suggested text sends no keys; typed text before a dimmed hint s
   assert.equal(await keysFor([`❯ ${dim('fix the quoted')}`, `  ${dim('commas')}`], 2, { row: 2, col: 5 }), '', 'its second row');
   assert.equal(await keysFor([`❯ /model ${dim('[name]')}`], 2, { row: 1, col: 12 }), '\x1b[C'.repeat(7), 'to the end of what is typed');
 });
+
+test('Enter is sent as submit only when the caret follows a backslash in the input box', async () => {
+  const at = async (screen, row, col) => {
+    const term = new Terminal({ cols: COLS, rows: 10, allowProposedApi: true });
+    await new Promise((resolve) => term.write(`${screen.join('\r\n')}\x1b[${row + 1};${col + 1}H`, resolve));
+    return InputClick.caretAfterBackslash(term);
+  };
+  const box = (text) => ['● output \\', RULE, text, RULE, '  status'];
+  assert.equal(await at(box('❯ fix C:\\'), 2, 9), true, 'trailing backslash');
+  assert.equal(await at(box('❯ a\\b'), 2, 5), false, 'caret not right after it');
+  assert.equal(await at(box('❯ abc'), 2, 5), false, 'no backslash');
+  assert.equal(await at(box('❯ abc'), 0, 10), false, 'output above the box ends in one, caret there');
+});

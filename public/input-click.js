@@ -8,6 +8,9 @@
  * keys: Up/Down to the clicked row, then, once the caret is there, Left/Right
  * to the clicked column, clamped to the text on that row.
  *
+ * caretAfterBackslash() tells the page when Enter must be sent as Claude
+ * Code's submit key, so a message can end in a backslash.
+ *
  * Usage (index.html, terminal mode):
  *   InputClick.install({ term, element: container, send: sendData, enabled: () => isClaudeTab });
  * moveTo() and the planning helpers work on any xterm Terminal, so tests drive
@@ -174,5 +177,25 @@
     });
   }
 
-  return { inputBox, clampColumn, charsBetween, targetFor, moveTo, install, PROMPT_INDENT };
+  /**
+   * Whether the caret in Claude Code's input box sits right after a `\`.
+   * Claude Code reads `\` + Enter as "new line" (its quick escape, which no
+   * setting turns off), so a message ending in a backslash can't be sent with
+   * Enter. The page sends SUBMIT_KEYS instead when this is true.
+   */
+  function caretAfterBackslash(term) {
+    const b = term.buffer.active;
+    if (b.type !== 'normal') return false;
+    const { row, col } = caret(term);
+    if (col < 1 || !inputBox(b, row)) return false;
+    const line = b.getLine(row);
+    const cell = line && line.getCell(col - 1);
+    return !!cell && cell.getChars() === '\\';
+  }
+
+  // Claude Code's chat:queueSubmit (Ctrl+X Enter): sends the message as typed,
+  // trailing backslash included, or queues it while a turn is running, as Enter would.
+  const SUBMIT_KEYS = '\x18\r';
+
+  return { inputBox, clampColumn, charsBetween, targetFor, moveTo, install, caretAfterBackslash, PROMPT_INDENT, SUBMIT_KEYS };
 });

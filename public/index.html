@@ -1140,6 +1140,14 @@
             el._t = setTimeout(() => el.classList.remove('visible'), 600);
             return false;
           }
+          // Enter after a trailing \ sends the message in Claude Code instead of
+          // starting a new line (Shift+Enter is the new-line key here).
+          if (event.key === 'Enter' && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing
+              && tabAgentId === CLAUDE_AGENT_ID && InputClick.caretAfterBackslash(term)) {
+            event.preventDefault();
+            sendData(InputClick.SUBMIT_KEYS);
+            return false;
+          }
           if (event.key === 'v' && event.ctrlKey && !event.shiftKey && !event.altKey) {
             // No programmatic reader on this origin — let the browser fire its
             // native paste event, handled by the capture listener above.
