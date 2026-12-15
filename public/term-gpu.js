@@ -32,6 +32,42 @@
   const MAX_LOSSES = 3;
   const LOSS_WINDOW_MS = 10 * 60 * 1000;
 
+  function canvasesOf(term) {
+    const el = term && term.element;
+    return el && typeof el.querySelectorAll === 'function' ? [...el.querySelectorAll('canvas')] : [];
+  }
+
+  /**
+   * The WebGL contexts on the canvases loading the addon added. getContext
+   * hands back a canvas's existing context, and null for a canvas that holds
+   * another kind (the addon's 2D link layer), so this creates nothing.
+   */
+  function webglContextsAdded(term, before) {
+    const old = new Set(before);
+    return canvasesOf(term)
+      .filter((c) => !old.has(c))
+      .map((c) => { try { return c.getContext('webgl2'); } catch { return null; } })
+      .filter(Boolean);
+  }
+
+  /**
+   * The addon's dispose() removes its canvas but leaves the WebGL context
+   * alive: its framebuffer and glyph textures stay in the GPU process until
+   * the page's garbage collector happens to free the canvas. A tab makes a
+   * new context every time it comes on screen, so without this every tab
+   * piles up contexts until Chromium's cap (16 per page) starts evicting the
+   * oldest: measured, 8 tabs in a maximized 2560x1440 window took the GPU
+   * process from 0.2 GB to 8.5 GB in six minutes of tab switching.
+   */
+  function releaseContexts(gls) {
+    for (const gl of gls) {
+      try {
+        const ext = gl.getExtension('WEBGL_lose_context');
+        if (ext) ext.loseContext();
+      } catch {}
+    }
+  }
+
   /**
    * @param {object} deps
    * @param {object} deps.term          xterm Terminal (needs loadAddon)
@@ -49,6 +85,8 @@
     const log = deps.log || (() => {});
 
     let addon = null;
+    // The WebGL contexts the current addon created (see releaseContexts).
+    let contexts = [];
     let active = !!deps.active;
     let losses = [];
     let retryTimer = null;
@@ -63,13 +101,17 @@
     function detach() {
       if (!addon) return;
       const old = addon;
+      const gls = contexts;
       addon = null;
+      contexts = [];
       try { old.dispose(); } catch {}
+      releaseContexts(gls);
     }
 
     function attach() {
       if (addon || gaveUp || !active) return;
       let next;
+      const before = canvasesOf(deps.term);
       try {
         next = deps.createAddon();
         deps.term.loadAddon(next);
@@ -79,6 +121,7 @@
         return;
       }
       addon = next;
+      contexts = webglContextsAdded(deps.term, before);
       if (typeof next.onContextLoss === 'function') {
         next.onContextLoss(() => {
           if (addon === next) lost('context lost');
