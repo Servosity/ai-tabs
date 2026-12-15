@@ -201,8 +201,18 @@ test('a second launch finds the window already showing this server and brings it
   const first = controlClient('local', { app: { pid: 111 } });
   await first.registered;
   assert.deepStrictEqual(await show(111), { shown: false }, 'a window never finds itself');
-  assert.deepStrictEqual(await show(222), { shown: true, pid: 111 });
+  const answer = show(222);
+  const asked = await first.waitFor('show-window');
+  first.send({ type: 'window-shown', id: asked.id, ok: true });
+  assert.deepStrictEqual(await answer, { shown: true, pid: 111 });
+  first.messages.length = 0;
+  const unanswered = show(222); // a hung window never says it came forward
   await first.waitFor('show-window');
+  assert.deepStrictEqual(await unanswered, { shown: false }, 'the new launch opens after all');
+
+  first.send({ type: 'leaving', reason: 'restart' }); // relaunchApp starting its replacement
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepStrictEqual(await show(222), { shown: false }, 'a window on its way out does not stop its replacement');
   first.ws.close();
 });
 

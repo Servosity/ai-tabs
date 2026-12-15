@@ -520,11 +520,17 @@ function connectControlWs() {
 
       case 'show-window': {
         // Another launch for this server found this window and closed itself.
-        const state = [...windows.values()].find((w) => !w.win.isDestroyed());
-        if (state && !state.win.isDestroyed()) {
+        // Says whether it did: with no window left the new launch must open.
+        const state = quitting ? null : [...windows.values()].find((w) => !w.win.isDestroyed());
+        if (state) {
           if (state.win.isMinimized()) state.win.restore();
           state.win.show();
           state.win.focus();
+        }
+        try {
+          controlWs.send(JSON.stringify({ type: 'window-shown', id: msg.id, ok: !!state }));
+        } catch (e) {
+          controlLog(`[control] window-shown send failed: ${e.message}`);
         }
         break;
       }

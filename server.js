@@ -36,6 +36,7 @@ const projectRootsLib = require('./lib/project-roots');
 const { createRetention, retentionMs, SWEEP_MS } = require('./lib/session-retention');
 const { createAgentState } = require('./lib/agent-state');
 const { createReadyTyper } = require('./lib/type-when-ready');
+const { SHELL: PTY_SHELL } = require('./lib/pty-manager');
 const { createTabStore } = require('./lib/tab-store');
 const appRecovery = require('./lib/app-recovery');
 const updateRestart = require('./lib/update-restart');
@@ -479,7 +480,10 @@ const MAX_PROMPT_LENGTH = 2000;
 // moves the cursor in cmd.exe and PowerShell, where the launch then sat unrun.
 const ENTER = '\r';
 // A command for a new tab's shell, typed once the shell is ready (lib/type-when-ready.js).
-const readyTyper = createReadyTyper({ write: (id, text) => ptyManager.write(id, text) });
+const readyTyper = createReadyTyper({
+  write: (id, text) => ptyManager.write(id, text),
+  readline: /^bash(\.exe)?$/i.test(path.basename(PTY_SHELL)),
+});
 const MAX_LAYOUT_TABS = 500; // tabs taken from one tab-layout message
 const PROMPT_FORBIDDEN_RE = /[\r\n\x00-\x08\x0b-\x1f\x7f]/; // one line, no control characters
 
@@ -997,13 +1001,27 @@ function shutdownServer() {
 
 // API: a window started for this server while another on this machine already
 // shows it asks that one to come forward instead of opening a second copy of
-// every tab (main.js, at start). Answers whether one did.
-app.post('/api/local-app/show', (req, res) => {
+// every tab (main.js, at start). Answers whether one did: only once that
+// window says it came forward, so a hung one, or one with no window left, lets
+// the new launch open. A window that said it is leaving (quit, or relaunchApp
+// starting its own replacement) doesn't count. Callers on this machine only.
+const SHOW_WINDOW_ACK_MS = 2000;
+const LOOPBACK_ADDRESSES = Object.freeze(new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']));
+const shownAcks = new Map(); // request id → resolve(ok)
+let nextShowId = 1;
+app.post('/api/local-app/show', async (req, res) => {
+  if (!LOOPBACK_ADDRESSES.has(req.socket.remoteAddress)) return res.status(403).json({ error: 'local only' });
   const pid = req.body && Number.isInteger(req.body.pid) ? req.body.pid : null;
-  const other = [...controlClients].find((c) => c.readyState === 1 && Number.isInteger(c._appPid) && c._appPid !== pid);
+  const other = [...controlClients].find((c) => c.readyState === 1 && Number.isInteger(c._appPid)
+    && c._appPid !== pid && !c._leaving);
   if (!other) return res.json({ shown: false });
-  other.send(JSON.stringify({ type: 'show-window' }));
-  res.json({ shown: true, pid: other._appPid });
+  const id = nextShowId++;
+  const ok = await new Promise((resolve) => {
+    const timer = setTimeout(() => { shownAcks.delete(id); resolve(false); }, SHOW_WINDOW_ACK_MS);
+    shownAcks.set(id, (shown) => { clearTimeout(timer); shownAcks.delete(id); resolve(shown); });
+    other.send(JSON.stringify({ type: 'show-window', id }));
+  });
+  res.json(ok ? { shown: true, pid: other._appPid } : { shown: false });
 });
 
 app.post('/api/shutdown', (req, res) => {
@@ -1761,6 +1779,12 @@ wss.on('connection', (ws, req) => {
         entry.claimedBy = ws._controlAddr;
         entry.claimedWindowId = msg.windowId != null ? String(msg.windowId) : null;
         serverDebugLog(`[open-tab] request=${msg.requestId} claimed by ${ws._controlAddr} window=${entry.claimedWindowId}`);
+        break;
+      }
+
+      case 'window-shown': {
+        const ack = controlClients.has(ws) && shownAcks.get(msg.id);
+        if (ack) ack(msg.ok === true);
         break;
       }
 
