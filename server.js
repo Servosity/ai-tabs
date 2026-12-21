@@ -581,6 +581,10 @@ function sessionRunning(agentSessionId) {
 
 // Sessions a close-tab API call is ending: any client's kill goes through.
 const closingSessions = new Set();
+// How long close-tab leaves the desktop app to close the tab and send the
+// kill itself before the server kills the session anyway. The app may not
+// have that tab at all (its window is already closed), and then nobody would.
+const CLOSE_TAB_KILL_GRACE_MS = 3000;
 // sessionId → the Electron instance whose tab created it, so each instance
 // mirrors the sessions it did not open itself.
 const sessionInstances = new Map();
@@ -1186,7 +1190,8 @@ function openTab({ cwd, command, title, background, claude, agent, resume, promp
   // Prune stale entries (>2 hours old with no live session)
   const TWO_HOURS = 2 * 60 * 60 * 1000;
   for (const [id, entry] of pendingRequests) {
-    if (Date.now() - entry.createdAt > TWO_HOURS) {
+    const live = entry.sessionId != null && ptyManager.sessions.has(entry.sessionId);
+    if (!live && Date.now() - entry.createdAt > TWO_HOURS) {
       pendingRequests.delete(id);
     }
   }
@@ -1328,7 +1333,17 @@ app.post('/api/sessions/:id/close-tab', (req, res) => {
   // here first makes the renderer reconnect/respawn under a NEW session id
   // before Electron's async window._sessionId check resolves — so the check
   // matches the stale id, the tab is never closed, and the PTY just rotates.
+  // When one IS connected, the server still kills it after a grace period,
+  // so sessionKilled is true either way. Ids are never reused within a run,
+  // so the timer cannot end a different session.
   if (sessionExists && !dispatched) endSession(id);
+  if (sessionExists && dispatched) {
+    setTimeout(() => {
+      if (!ptyManager.sessions.has(id)) return;
+      console.log(`[close-tab] session ${id}: no app closed its tab, ending it here`);
+      endSession(id);
+    }, CLOSE_TAB_KILL_GRACE_MS).unref();
+  }
 
   if (!dispatched && !sessionExists) {
     return res.status(404).json({ error: 'Session not found and no control client connected' });
@@ -1625,12 +1640,13 @@ function createSession(msg, ws) {
     pendingRequests.get(msg.requestId).sessionId = id;
   }
 
-  // Auto-type command if provided (e.g., from open-tab API)
+  // Auto-type command if provided (e.g., from open-tab API). The shell exits
+  // with it, so the session ends however the command does.
   if (command) {
     const typed = commandAgent
       ? commandWithHooks(command, commandAgent)
       : command;
-    readyTyper.type(id, typed + ENTER);
+    readyTyper.type(id, commandLaunch.endShellAfter(typed, PTY_SHELL) + ENTER);
   } else if (launchAgent) {
     if (!launchAgent.installed) {
       setTimeout(() => broadcastToSession(id, {

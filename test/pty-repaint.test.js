@@ -126,3 +126,18 @@ test('isAltScreen reports false for a session that never switched', () => {
   assert.strictEqual(mgr.isAltScreen(id), false);
   assert.strictEqual(mgr.isAltScreen(999), false);
 });
+
+test('plain output keeps lines that end in CRLF, and still collapses a spinner', () => {
+  let feed = null;
+  const mgr = new PtyManager({ spawn: () => ({ ...fakeSpawn([])(), onData(cb) { feed = cb; } }) });
+  const { id } = mgr.create('/tmp', () => {}, () => {}, () => {}, 120, 30);
+  // cmd.exe echoing a typed line through ConPTY, as a real session sent it.
+  feed('\x1b[?25l\r\n(c) Microsoft Corporation. All rights reserved.\x1b[4;1HC:\\work>\x1b[?25h');
+  feed('echo --mark\r\n');
+  feed('--mark\r\n');
+  feed('\r\nC:\\work>');
+  feed('\r\nworking |\rworking /\rworking -\r\n');
+  assert.deepStrictEqual(mgr.getRecentOutputPlain(id).split('\n'), [
+    '', '(c) Microsoft Corporation. All rights reserved.C:\\work>echo --mark', '--mark', '', 'C:\\work>', 'working -', '',
+  ]);
+});
