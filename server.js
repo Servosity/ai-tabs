@@ -1580,9 +1580,10 @@ function createSession(msg, ws) {
     },
     (exitCode) => {
       broadcastToSession(id, { type: 'exit', exitCode });
-      // A tab opened to run a command goes away with it: its final screen is
-      // not worth a tab (and a renderer) left open until someone closes it.
-      if (command) sendCloseTab(id, sessionWindows.get(id) || null);
+      // A tab opened to run a plain command (an orchestrator) goes away with
+      // it: its final screen is not worth a tab left open. One that ran an
+      // agent stays, so its last answer can be read before closing it.
+      if (command && !commandAgent) sendCloseTab(id, sessionWindows.get(id) || null);
       sessionWindows.delete(id);
       sessionInstances.delete(id);
       tabStore.ended(id);

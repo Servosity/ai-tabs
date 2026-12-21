@@ -171,10 +171,10 @@ const BASH = process.platform === 'win32' ? GIT_BASH : '/bin/bash';
 // A command that runs until killed, writing its pid where the test can read it.
 // Under bash it is two lines, the first only a comment, and ends in a comment:
 // each of those once ended the shell too early or kept it from ending.
-function holderCommand(h, pidFile, { bash = false } = {}) {
+function holderCommand(h, pidFile, { bash = false, then = '' } = {}) {
   const script = path.join(h.tmpDir, 'holder.js');
   fs.writeFileSync(script, `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1e9);`);
-  if (!bash) return `"${process.execPath}" "${script}"`;
+  if (!bash) return `"${process.execPath}" "${script}"${then}`;
   const slash = (p) => p.replace(/\\/g, '/');
   return `# opened by the test\n"${slash(process.execPath)}" "${slash(script)}" # until killed`;
 }
@@ -245,9 +245,11 @@ test('under bash, the session ends when the command is killed or interrupted, wh
   }
 });
 
-test('a tab opened to run a command is closed in the desktop app when the command ends', async (t) => {
+test('a tab opened to run a command is closed when it ends, one that ran claude is left open', async (t) => {
   if (!handle.base) return t.skip('no non-internal IPv4');
   const opened = await openHolder(handle);
+  // Seen as a claude tab; the killed holder fails, so claude never runs.
+  const agentTab = await openHolder(handle, { then: ' && claude' });
   const app = new WebSocket(`ws://127.0.0.1:${handle.port}`);
   await new Promise((resolve) => app.on('open', resolve));
   const closes = [];
@@ -261,6 +263,10 @@ test('a tab opened to run a command is closed in the desktop app when the comman
     process.kill(opened.pid);
     await assertEnded(handle, opened, 'after the command ended');
     await waitFor(() => closes.includes(opened.sessionId), 'the app was never told to close the tab');
+    process.kill(agentTab.pid);
+    await assertEnded(handle, agentTab, 'after the claude tab\'s command ended');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(!closes.includes(agentTab.sessionId), 'a claude tab was closed');
   } finally {
     app.close();
   }
