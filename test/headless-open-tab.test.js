@@ -162,12 +162,20 @@ test('a raw command that starts claude is a claude tab, like a project click', a
 });
 
 // ── A session ends when what it was opened to run ends ──
+// Under the test shell (cmd.exe on Windows) and under bash, the shell ai-tabs
+// uses on Windows when Git is installed: it is ended by a prompt hook instead.
+
+const GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe';
+const BASH = process.platform === 'win32' ? GIT_BASH : '/bin/bash';
 
 // A command that runs until killed, writing its pid where the test can read it.
-function holderCommand(pidFile) {
-  const script = path.join(handle.tmpDir, 'holder.js');
+// Under bash it also ends in a comment, which a typed "; exit" would join.
+function holderCommand(h, pidFile, { bash = false } = {}) {
+  const script = path.join(h.tmpDir, 'holder.js');
   fs.writeFileSync(script, `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1e9);`);
-  return `"${process.execPath}" "${script}"`;
+  if (!bash) return `"${process.execPath}" "${script}"`;
+  const slash = (p) => p.replace(/\\/g, '/');
+  return `"${slash(process.execPath)}" "${slash(script)}" # until killed`;
 }
 
 async function waitFor(check, what, ms = 10000) {
@@ -180,35 +188,57 @@ async function waitFor(check, what, ms = 10000) {
   }
 }
 
-async function openHolder() {
-  const pidFile = path.join(handle.tmpDir, `holder-${Date.now()}.pid`);
-  const cwd = handle.tmpDir.replace(/\\/g, '/');
-  const posted = await postOpenTab({ cwd, command: holderCommand(pidFile), background: true });
-  assert.strictEqual(posted.status, 200);
-  const { requestId } = posted.body;
-  const { sessionId } = await (await api(`/api/requests/${requestId}/status`)).json();
+const apiOf = (h) => (route, init) => fetch(`http://127.0.0.1:${h.port}${route}`, init);
+
+async function openHolder(h, opts) {
+  const call = apiOf(h);
+  const pidFile = path.join(h.tmpDir, `holder-${Date.now()}.pid`);
+  const cwd = h.tmpDir.replace(/\\/g, '/');
+  const res = await call('/api/open-tab', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cwd, command: holderCommand(h, pidFile, opts), background: true }),
+  });
+  assert.strictEqual(res.status, 200);
+  const { requestId } = await res.json();
+  const { sessionId } = await (await call(`/api/requests/${requestId}/status`)).json();
   const pid = await waitFor(() => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, 'utf8')), 'the command never started');
   return { requestId, sessionId, pid };
 }
 
-async function assertEnded({ requestId, sessionId }, what) {
-  await waitFor(async () => !(await (await api('/api/sessions')).json()).some((s) => s.id === sessionId), `${what}: still in /api/sessions`);
-  const status = await (await api(`/api/requests/${requestId}/status`)).json();
+async function assertEnded(h, { requestId, sessionId }, what) {
+  const call = apiOf(h);
+  await waitFor(async () => !(await (await call('/api/sessions')).json()).some((s) => s.id === sessionId), `${what}: still in /api/sessions`);
+  const status = await (await call(`/api/requests/${requestId}/status`)).json();
   assert.strictEqual(status.alive, false, `${what}: status still alive`);
+}
+
+async function externalKillEndsSession(h, opts) {
+  const opened = await openHolder(h, opts);
+  assert.strictEqual((await (await apiOf(h)(`/api/requests/${opened.requestId}/status`)).json()).alive, true);
+  process.kill(opened.pid);
+  await assertEnded(h, opened, 'after an external kill');
+  await new Promise((r) => setTimeout(r, 500)); // Windows: let the shell let go of its cwd
 }
 
 test('killing the command a tab was opened to run ends the session', async (t) => {
   if (!handle.base) return t.skip('no non-internal IPv4');
-  const opened = await openHolder();
-  assert.strictEqual((await (await api(`/api/requests/${opened.requestId}/status`)).json()).alive, true);
-  process.kill(opened.pid);
-  await assertEnded(opened, 'after an external kill');
-  await new Promise((r) => setTimeout(r, 500)); // Windows: let the shell let go of its cwd
+  await externalKillEndsSession(handle);
+});
+
+test('under bash, killing the command ends the session too, whatever the command ends with', async (t) => {
+  if (!handle.base) return t.skip('no non-internal IPv4');
+  if (!fs.existsSync(BASH)) return t.skip('no bash');
+  const bashServer = await startTestServer({ env: { AI_TABS_HEADLESS: '1', AI_TABS_SHELL: BASH } });
+  try {
+    await externalKillEndsSession(bashServer, { bash: true });
+  } finally {
+    stopTestServer(bashServer);
+  }
 });
 
 test('close-tab ends the session even when the app that was told to close it does not', async (t) => {
   if (!handle.base) return t.skip('no non-internal IPv4');
-  const opened = await openHolder();
+  const opened = await openHolder(handle);
   // A desktop app that is connected but has no such tab: it ignores close-tab.
   const app = new WebSocket(`ws://127.0.0.1:${handle.port}`);
   await new Promise((resolve) => app.on('open', resolve));
@@ -218,7 +248,7 @@ test('close-tab ends the session even when the app that was told to close it doe
     const closed = await (await api(`/api/sessions/${opened.sessionId}/close-tab`, { method: 'POST' })).json();
     assert.strictEqual(closed.tabClosed, true);
     assert.strictEqual(closed.sessionKilled, true);
-    await assertEnded(opened, 'after close-tab');
+    await assertEnded(handle, opened, 'after close-tab');
     await waitFor(() => { try { process.kill(opened.pid, 0); return false; } catch { return true; } }, 'the command outlived close-tab');
   } finally {
     app.close();

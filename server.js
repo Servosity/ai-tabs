@@ -1524,6 +1524,8 @@ function createSession(msg, ws) {
   // Names this tab, not the window it starts in, so the server resolves it
   // to wherever the tab is when the caller asks (it may be dragged away).
   extraEnv.CC_TABS_WINDOW_ID = tabWindowToken(nextId);
+  // A request's command ends its tab, however the command ends.
+  if (command) Object.assign(extraEnv, commandLaunch.endShellEnv(PTY_SHELL));
 
   // A raw command that starts Claude (open-tab API) is treated like a
   // registry launch: Claude's env, detection, hooks and status line.
