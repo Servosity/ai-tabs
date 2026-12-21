@@ -26,6 +26,9 @@ before(async () => {
 });
 after(() => { stopTestServer(handle); fs.rmSync(agentsFile, { force: true }); });
 
+// A command that waits for input: the tab's shell exits with its command.
+const WAITS = process.platform === 'win32' ? 'pause' : 'read x';
+
 const api = (path, init) => fetch(`http://127.0.0.1:${handle.port}${path}`, init);
 
 async function postOpenTab(body) {
@@ -39,7 +42,7 @@ test('with nobody connected the server opens the tab and a later viewer attaches
   if (!handle.base) return t.skip('no non-internal IPv4');
   const cwd = handle.tmpDir.replace(/\\/g, '/');
 
-  const posted = await postOpenTab({ cwd, command: 'echo probe', title: 'probe', background: true });
+  const posted = await postOpenTab({ cwd, command: WAITS, title: 'probe', background: true });
   assert.strictEqual(posted.status, 200);
   const { requestId } = posted.body;
 
@@ -148,7 +151,7 @@ test('a raw command that starts claude is a claude tab, like a project click', a
   const cwd = handle.tmpDir.replace(/\\/g, '/');
   // Recognised as launching claude, but a comment to the shell: nothing runs.
   const comment = process.platform === 'win32' ? 'rem' : '#';
-  for (const [command, expected] of [[`${comment} ; claude`, 'claude'], ['echo plain', null]]) {
+  for (const [command, expected] of [[`${comment} ; claude`, 'claude'], [WAITS, null]]) {
     const posted = await postOpenTab({ cwd, command });
     const { sessionId } = await (await api(`/api/requests/${posted.body.requestId}/status`)).json();
     const listed = (await (await api('/api/sessions')).json()).find((s) => s.id === sessionId);
@@ -156,4 +159,69 @@ test('a raw command that starts claude is a claude tab, like a project click', a
     await api(`/api/sessions/${sessionId}/kill`, { method: 'POST' });
   }
   await new Promise((r) => setTimeout(r, 500)); // Windows: let the shells let go of their cwd
+});
+
+// ── A session ends when what it was opened to run ends ──
+
+// A command that runs until killed, writing its pid where the test can read it.
+function holderCommand(pidFile) {
+  const script = path.join(handle.tmpDir, 'holder.js');
+  fs.writeFileSync(script, `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1e9);`);
+  return `"${process.execPath}" "${script}"`;
+}
+
+async function waitFor(check, what, ms = 10000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    assert.ok(Date.now() < deadline, what);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+async function openHolder() {
+  const pidFile = path.join(handle.tmpDir, `holder-${Date.now()}.pid`);
+  const cwd = handle.tmpDir.replace(/\\/g, '/');
+  const posted = await postOpenTab({ cwd, command: holderCommand(pidFile), background: true });
+  assert.strictEqual(posted.status, 200);
+  const { requestId } = posted.body;
+  const { sessionId } = await (await api(`/api/requests/${requestId}/status`)).json();
+  const pid = await waitFor(() => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, 'utf8')), 'the command never started');
+  return { requestId, sessionId, pid };
+}
+
+async function assertEnded({ requestId, sessionId }, what) {
+  await waitFor(async () => !(await (await api('/api/sessions')).json()).some((s) => s.id === sessionId), `${what}: still in /api/sessions`);
+  const status = await (await api(`/api/requests/${requestId}/status`)).json();
+  assert.strictEqual(status.alive, false, `${what}: status still alive`);
+}
+
+test('killing the command a tab was opened to run ends the session', async (t) => {
+  if (!handle.base) return t.skip('no non-internal IPv4');
+  const opened = await openHolder();
+  assert.strictEqual((await (await api(`/api/requests/${opened.requestId}/status`)).json()).alive, true);
+  process.kill(opened.pid);
+  await assertEnded(opened, 'after an external kill');
+  await new Promise((r) => setTimeout(r, 500)); // Windows: let the shell let go of its cwd
+});
+
+test('close-tab ends the session even when the app that was told to close it does not', async (t) => {
+  if (!handle.base) return t.skip('no non-internal IPv4');
+  const opened = await openHolder();
+  // A desktop app that is connected but has no such tab: it ignores close-tab.
+  const app = new WebSocket(`ws://127.0.0.1:${handle.port}`);
+  await new Promise((resolve) => app.on('open', resolve));
+  app.send(JSON.stringify({ type: 'register-control', instance: 'deaf-app' }));
+  await new Promise((r) => setTimeout(r, 200));
+  try {
+    const closed = await (await api(`/api/sessions/${opened.sessionId}/close-tab`, { method: 'POST' })).json();
+    assert.strictEqual(closed.tabClosed, true);
+    assert.strictEqual(closed.sessionKilled, true);
+    await assertEnded(opened, 'after close-tab');
+    await waitFor(() => { try { process.kill(opened.pid, 0); return false; } catch { return true; } }, 'the command outlived close-tab');
+  } finally {
+    app.close();
+  }
+  await new Promise((r) => setTimeout(r, 500)); // Windows: let the shell let go of its cwd
 });

@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const {
+  endShellAfter,
   parseTabSessionId,
   commandLaunchesClaude,
   withHookSettings,
@@ -76,4 +77,14 @@ test("a command's own --settings file is merged with the hook settings", (t) => 
     `claude --settings '${dir}/missing.json'`,
     'npm test',
   ]) assert.equal(withMergedSettings(untouched, hooks, dir), untouched);
+});
+
+test("a request's command is followed by its shell's own exit", () => {
+  for (const [command, shell, typed] of [
+    ['claude -p hi', 'C:\\Program Files\\Git\\bin\\bash.exe', 'claude -p hi; exit'],
+    ['claude -p hi', '/bin/bash', 'claude -p hi; exit'],
+    ['claude -p hi', 'C:\\Windows\\System32\\cmd.exe', 'claude -p hi & exit'],
+    ['claude -p hi', 'pwsh.exe', 'claude -p hi; exit'],
+    ['cd x && claude ;  ', '/bin/bash', 'cd x && claude; exit'],
+  ]) assert.equal(endShellAfter(command, shell), typed, `${command} in ${shell}`);
 });
