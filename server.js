@@ -1310,6 +1310,21 @@ app.post('/api/sessions/:id/kill', (req, res) => {
   res.json({ ok: true, killed: id });
 });
 
+/**
+ * Ask every desktop app to close the tab showing a session.
+ * @param {number} id session id
+ * @param {string|null} windowId the window it was last seen in
+ * @returns {boolean} whether any app was told
+ */
+function sendCloseTab(id, windowId) {
+  const closeMsg = JSON.stringify({ type: 'close-tab', sessionId: id, windowId });
+  let dispatched = false;
+  for (const client of controlClients) {
+    if (client.readyState === 1) { client.send(closeMsg); dispatched = true; }
+  }
+  return dispatched;
+}
+
 // API: close the Electron tab hosting a session (also kills the PTY).
 // Lets a Claude Code session running inside ai-tabs close its own tab via
 // the session ID exposed in the CC_TABS_SESSION_ID env var.
@@ -1321,11 +1336,7 @@ app.post('/api/sessions/:id/close-tab', (req, res) => {
   const windowId = sessionWindows.get(id) || null;
 
   if (sessionExists) closingSessions.add(id);
-  const closeMsg = JSON.stringify({ type: 'close-tab', sessionId: id, windowId });
-  let dispatched = false;
-  for (const client of controlClients) {
-    if (client.readyState === 1) { client.send(closeMsg); dispatched = true; }
-  }
+  const dispatched = sendCloseTab(id, windowId);
 
   // Kill the PTY ourselves ONLY when no control client will close the tab.
   // When a control client IS connected, its closeTab() handler tears the PTY
@@ -1569,6 +1580,9 @@ function createSession(msg, ws) {
     },
     (exitCode) => {
       broadcastToSession(id, { type: 'exit', exitCode });
+      // A tab opened to run a command goes away with it: its final screen is
+      // not worth a tab (and a renderer) left open until someone closes it.
+      if (command) sendCloseTab(id, sessionWindows.get(id) || null);
       sessionWindows.delete(id);
       sessionInstances.delete(id);
       tabStore.ended(id);

@@ -245,6 +245,28 @@ test('under bash, the session ends when the command is killed or interrupted, wh
   }
 });
 
+test('a tab opened to run a command is closed in the desktop app when the command ends', async (t) => {
+  if (!handle.base) return t.skip('no non-internal IPv4');
+  const opened = await openHolder(handle);
+  const app = new WebSocket(`ws://127.0.0.1:${handle.port}`);
+  await new Promise((resolve) => app.on('open', resolve));
+  const closes = [];
+  app.on('message', (raw) => {
+    const msg = JSON.parse(raw);
+    if (msg.type === 'close-tab') closes.push(msg.sessionId);
+  });
+  app.send(JSON.stringify({ type: 'register-control', instance: 'watching-app' }));
+  await new Promise((r) => setTimeout(r, 200));
+  try {
+    process.kill(opened.pid);
+    await assertEnded(handle, opened, 'after the command ended');
+    await waitFor(() => closes.includes(opened.sessionId), 'the app was never told to close the tab');
+  } finally {
+    app.close();
+  }
+  await new Promise((r) => setTimeout(r, 500)); // Windows: let the shell let go of its cwd
+});
+
 test('close-tab ends the session even when the app that was told to close it does not', async (t) => {
   if (!handle.base) return t.skip('no non-internal IPv4');
   const opened = await openHolder(handle);
