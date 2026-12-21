@@ -226,12 +226,20 @@ test('killing the command a tab was opened to run ends the session', async (t) =
   await externalKillEndsSession(handle);
 });
 
-test('under bash, killing the command ends the session too, whatever the command ends with', async (t) => {
+test('under bash, the session ends when the command is killed or interrupted, whatever it ends with', async (t) => {
   if (!handle.base) return t.skip('no non-internal IPv4');
   if (!fs.existsSync(BASH)) return t.skip('no bash');
   const bashServer = await startTestServer({ env: { AI_TABS_HEADLESS: '1', AI_TABS_SHELL: BASH } });
   try {
     await externalKillEndsSession(bashServer, { bash: true });
+    // Ctrl+C in the tab ends the command and makes bash drop the rest of the
+    // line it was running, the typed exit included: the prompt hook ends it.
+    const interrupted = await openHolder(bashServer, { bash: true });
+    await apiOf(bashServer)(`/api/sessions/${interrupted.sessionId}/input`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ data: '\x03' }),
+    });
+    await assertEnded(bashServer, interrupted, 'after Ctrl+C');
+    await new Promise((r) => setTimeout(r, 500)); // Windows: let the shell let go of its cwd
   } finally {
     stopTestServer(bashServer);
   }

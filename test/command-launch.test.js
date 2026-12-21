@@ -81,9 +81,12 @@ test("a command's own --settings file is merged with the hook settings", (t) => 
 
 test("a request's command is typed so its shell exits with it", () => {
   const awkward = 'claude -p hi & # note\ncat <<EOF\nx\nEOF';
-  for (const shell of ['C:\\Program Files\\Git\\bin\\bash.exe', '/bin/bash', '/bin/sh', '/usr/bin/zsh']) {
-    assert.equal(endShellAfter(awkward, shell), `{ :\n${awkward}\n}; exit`, shell);
-  }
+  for (const [shell, open] of [
+    ['C:\\Program Files\\Git\\bin\\bash.exe', "{ eval 'PROMPT_COMMAND=exit' 2>/dev/null; export -n PROMPT_COMMAND 2>/dev/null"],
+    ['/bin/bash', "{ eval 'PROMPT_COMMAND=exit' 2>/dev/null; export -n PROMPT_COMMAND 2>/dev/null"],
+    ['/bin/sh', '{ :'],
+    ['/usr/bin/zsh', '{ :'],
+  ]) assert.equal(endShellAfter(awkward, shell), `${open}\n${awkward}\n}; exit`, shell);
   for (const [shell, typed] of [
     ['C:\\Windows\\System32\\cmd.exe', 'claude -p hi & exit'],
     ['pwsh.exe', 'claude -p hi; exit'],
