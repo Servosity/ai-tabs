@@ -6,7 +6,6 @@ const path = require('node:path');
 
 const {
   endShellAfter,
-  endShellEnv,
   parseTabSessionId,
   commandLaunchesClaude,
   withHookSettings,
@@ -80,18 +79,13 @@ test("a command's own --settings file is merged with the hook settings", (t) => 
   ]) assert.equal(withMergedSettings(untouched, hooks, dir), untouched);
 });
 
-test("a request's command ends its shell: by bash's prompt hook, or an exit typed after it", () => {
-  const bash = 'C:\\Program Files\\Git\\bin\\bash.exe';
-  const awkward = 'claude -p hi & # note\ncat <<EOF\nx\nEOF\n';
-  assert.equal(endShellAfter(awkward, bash), awkward, 'bash gets the command exactly as given');
-  assert.equal(endShellAfter(awkward, '/bin/bash'), awkward);
-  assert.deepEqual(Object.keys(endShellEnv(bash)), ['PROMPT_COMMAND']);
+test("a request's command is typed so its shell exits with it", () => {
+  const awkward = 'claude -p hi & # note\ncat <<EOF\nx\nEOF';
+  for (const shell of ['C:\\Program Files\\Git\\bin\\bash.exe', '/bin/bash', '/bin/sh', '/usr/bin/zsh']) {
+    assert.equal(endShellAfter(awkward, shell), `{ :\n${awkward}\n}; exit`, shell);
+  }
   for (const [shell, typed] of [
     ['C:\\Windows\\System32\\cmd.exe', 'claude -p hi & exit'],
     ['pwsh.exe', 'claude -p hi; exit'],
-    ['/bin/sh', 'claude -p hi; exit'],
-  ]) {
-    assert.equal(endShellAfter('claude -p hi  ', shell), typed, shell);
-    assert.deepEqual(endShellEnv(shell), {}, shell);
-  }
+  ]) assert.equal(endShellAfter('claude -p hi  ', shell), typed, shell);
 });

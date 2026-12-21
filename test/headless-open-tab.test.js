@@ -163,19 +163,20 @@ test('a raw command that starts claude is a claude tab, like a project click', a
 
 // ── A session ends when what it was opened to run ends ──
 // Under the test shell (cmd.exe on Windows) and under bash, the shell ai-tabs
-// uses on Windows when Git is installed: it is ended by a prompt hook instead.
+// uses on Windows when Git is installed.
 
 const GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe';
 const BASH = process.platform === 'win32' ? GIT_BASH : '/bin/bash';
 
 // A command that runs until killed, writing its pid where the test can read it.
-// Under bash it also ends in a comment, which a typed "; exit" would join.
+// Under bash it is two lines, the first only a comment, and ends in a comment:
+// each of those once ended the shell too early or kept it from ending.
 function holderCommand(h, pidFile, { bash = false } = {}) {
   const script = path.join(h.tmpDir, 'holder.js');
   fs.writeFileSync(script, `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1e9);`);
   if (!bash) return `"${process.execPath}" "${script}"`;
   const slash = (p) => p.replace(/\\/g, '/');
-  return `"${slash(process.execPath)}" "${slash(script)}" # until killed`;
+  return `# opened by the test\n"${slash(process.execPath)}" "${slash(script)}" # until killed`;
 }
 
 async function waitFor(check, what, ms = 10000) {
