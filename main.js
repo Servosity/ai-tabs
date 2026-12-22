@@ -35,6 +35,7 @@ const SETTINGS_FILE = path.join(__dirname, 'data', 'settings.json');
 // userData; no argument means the picker decides (see whenReady).
 const servers = require('./lib/servers');
 const clientIdentity = require('./lib/client-identity');
+const { createCloseReporter } = require('./lib/tab-close');
 const { sessionsToAdopt } = require('./lib/session-mirror');
 const crypto = require('crypto');
 const SERVERS_FILE = path.join(app.getPath('userData'), 'servers.json');
@@ -442,6 +443,15 @@ function controlLog(msg) {
   } catch {}
 }
 
+// Tells the server about every tab closed by hand (lib/tab-close.js).
+const closeReporter = createCloseReporter({
+  send: (msg) => {
+    if (!controlWs || controlWs.readyState !== 1) return false;
+    try { controlWs.send(JSON.stringify(msg)); return true; } catch { return false; }
+  },
+  log: controlLog,
+});
+
 function connectControlWs() {
   const WS = require('ws');
   const wsBase = isRemoteMode
@@ -471,6 +481,7 @@ function connectControlWs() {
       app: isRemoteMode ? undefined : { pid: process.pid },
     }));
     reportControlWindows();
+    closeReporter.flush();
   });
 
   ws.on('message', (rawData) => {
@@ -540,6 +551,10 @@ function connectControlWs() {
         controlLog(`[control] control-revoked by=${msg.by}`);
         isController = false;
         knownControlPeer = true; // someone else just took the slot from us
+        break;
+
+      case 'tab-closed-ack':
+        closeReporter.confirmed(msg.sessionId);
         break;
 
       case 'sessions-changed':
@@ -1278,21 +1293,34 @@ function closeTab(state, id, { keepSession = false } = {}) {
   if (tab.locked) return;
 
   // The kill is sent here, explicitly: a page going away never ends its
-  // session by itself. The server only kills a session this user drives (or
-  // nobody does); one someone else drives lives on, so it is not mirrored
-  // back in.
+  // session by itself. The page sends it, and the app reports the close to
+  // the server as well, for a page whose socket is down. The server only
+  // kills a session this user drives (or nobody does); one someone else
+  // drives lives on, so it is not mirrored back in.
   if (tab.sessionId != null && !keepSession) dismissedSessions.add(tab.sessionId);
   const wc = tab.view.webContents;
   // The view leaves the window now; its page is destroyed once the kill has
   // had time to go out, or the session would be left running unwatched.
   const destroy = () => { if (!wc.isDestroyed()) wc.close(); };
+  if (keepSession) controlLog(`[tab-close] view closed, session=${tab.sessionId} left running`);
+  const boot = serverBoot;
+  let reported = false;
+  const report = (sid) => {
+    if (reported || keepSession) return;
+    reported = true;
+    closeReporter.closed({
+      sessionId: Number.isInteger(sid) ? sid : tab.sessionId, boot, client: clientIdentity.loadIdentity(IDENTITY_FILE),
+    });
+  };
   if (!wc.isDestroyed() && !keepSession) {
-    const fallback = setTimeout(destroy, KILL_HANDOVER_TIMEOUT_MS);
+    // A page that does not answer in time is reported by the id last known.
+    const fallback = setTimeout(() => { report(null); destroy(); }, KILL_HANDOVER_TIMEOUT_MS);
     wc.executeJavaScript(
       `(() => { try { if (window._ws && window._ws.readyState === WebSocket.OPEN) window._ws.send(JSON.stringify({type:'kill'})); } catch(e){} return window._sessionId; })()`
-    ).then((sid) => { if (sid != null) dismissedSessions.add(sid); }).catch(() => {})
+    ).then((sid) => { if (sid != null) dismissedSessions.add(sid); report(sid); }).catch(() => report(null))
       .finally(() => { clearTimeout(fallback); setTimeout(destroy, KILL_FLUSH_MS); });
   } else {
+    report(null);
     destroy();
   }
 
