@@ -78,3 +78,21 @@ test('control clients hear each new session with the instance that opened it', (
   const changed = control.sent.filter((m) => m.type === 'sessions-changed').at(-1);
   assert.deepStrictEqual(changed.sessions.find((s) => s.id === sessionId).instance, 'inst-1');
 });
+
+test('a tab closed in the app ends its session although its page never sent the kill', (t) => {
+  const { control, jeff, al, sessionId } = share(t);
+  const boot = control.sent.find((m) => m.type === 'control-ready').boot;
+  jeff.close(); // the page is gone without a word
+  const running = () => server.ptyManager.sessions.has(sessionId);
+
+  al.receive({ type: 'tab-closed', sessionId, boot, client: JEFF });
+  assert.ok(running(), 'only a desktop app may report a closed tab');
+  control.receive({ type: 'tab-closed', sessionId, boot, client: AL });
+  assert.ok(running(), 'someone else drives it');
+  control.receive({ type: 'tab-closed', sessionId, boot: 'an-earlier-server', client: JEFF });
+  assert.ok(running(), 'the id belongs to another server process');
+
+  control.receive({ type: 'tab-closed', sessionId, boot, client: JEFF });
+  assert.ok(!running());
+  assert.strictEqual(control.sent.filter((m) => m.type === 'tab-closed-ack' && m.sessionId === sessionId).length, 3);
+});

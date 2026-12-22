@@ -1789,6 +1789,23 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
+      case 'tab-closed': {
+        // A tab was closed by hand. Its page sends a kill of its own, but one
+        // that was reconnecting or hung could not (lib/tab-close.js).
+        if (!controlClients.has(ws) || !Number.isInteger(msg.sessionId)) break;
+        // Handled right here, whichever way it goes: the app can forget it.
+        ws.send(JSON.stringify({ type: 'tab-closed-ack', sessionId: msg.sessionId }));
+        if (msg.boot && msg.boot !== BOOT_ID) break; // an id of an earlier server process
+        if (!ptyManager.sessions.has(msg.sessionId)) break; // the page's kill got through
+        if (!tabOwners.mayDrive(msg.sessionId, normalizeClient(msg.client, ws._client.id))) {
+          serverDebugLog(`[tab-close] session=${msg.sessionId} kept: someone else drives it`);
+          break;
+        }
+        serverDebugLog(`[tab-close] session=${msg.sessionId} ended on the app's report`);
+        endSession(msg.sessionId);
+        break;
+      }
+
       case 'tab-layout': {
         // How this app shows its tabs (title, pinned, muted, order), saved
         // with each so a reopened tab looks the way it did. An app speaks
