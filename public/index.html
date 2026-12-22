@@ -1404,9 +1404,6 @@
           document.title = projectName;
         }
 
-        // main.js: this tab no longer wants the user (lib/attention-manager.js).
-        window._clearAttention = markActive;
-
         // The server process this tab's session lives in.
         let serverBoot = params.get('boot') || null;
 
@@ -1518,6 +1515,9 @@
                 markIdle();
                 // The agent stopped drawing: an image still on screen can get its rows now.
                 if (inlineMarks && msg.type === 'idle') inlineMarks.settled();
+                break;
+              case 'clear-attention':
+                markActive();
                 break;
               case 'settled':
                 // The agent stopped, but whether that is worth a flash is being decided elsewhere.

@@ -711,16 +711,20 @@ app.use('/api', originGuard);
 
 // Which tabs flash: ai-tabs decides, unless a local program has taken over.
 const attentionManager = createAttentionManager({
-  flash: (id, reason) => broadcastToSession(id, { type: 'idle', sessionId: id, reason: reason || null }),
-  clearFlash: (id) => sendToApps({ type: 'clear-attention', sessionId: id }),
+  boot: BOOT_ID,
+  flash: (id, reason, decided) => {
+    broadcastToSession(id, { type: 'idle', sessionId: id, reason: reason || null });
+    if (decided) sendToApps({ type: 'flash-tab', sessionId: id });
+  },
+  clearFlash: (id) => {
+    broadcastToSession(id, { type: 'clear-attention', sessionId: id });
+    sendToApps({ type: 'clear-attention', sessionId: id });
+  },
 });
+const REPLAY_ATTENTION_MS = 5000; // a reopened window's pages need a moment to attach
 
 // Notification bridge (for CC's hook system)
-// It cannot say which tab it means, so it flashes nothing while a manager
-// decides that tab by tab (lib/attention-manager.js).
-app.use('/api', createNotificationRouter((msg) => {
-  if (!attentionManager.active()) broadcastAll(msg);
-}, pushNotifier));
+app.use('/api', createNotificationRouter(broadcastAll, pushNotifier));
 
 // Attention hooks — Claude Code's Stop / Notification / PreToolUse hooks
 // (pointed at scripts/attention-forward.js) POST here when the session wants
@@ -1754,6 +1758,7 @@ wss.on('connection', (ws, req) => {
         // Allowed for any authenticated connection (localhost or remote with valid key).
         controlClients.add(ws);
         retention.setAppConnected(true);
+        setTimeout(() => attentionManager.replay(), REPLAY_ATTENTION_MS).unref();
         if (typeof msg.instance === 'string' && msg.instance) ws._instance = msg.instance.slice(0, 64);
         // A window on this machine names its process, so the server can tell
         // a window that died from one that only lost its connection. Never

@@ -241,7 +241,7 @@ Every tab's `CC_TABS_WINDOW_ID` names the tab itself (`tab-<id>`), not the windo
 
 By default a tab flashes for every finished turn, question, plan and permission prompt. A program on the same machine can take that decision over:
 
-- `POST /api/attention/renew` takes over for 30 seconds and returns every tab that wants attention: why, and the end of the agent's last message. Call it every few seconds to stay in charge.
+- `POST /api/attention/renew` takes over for 30 seconds and returns every tab that wants attention: why, and the end of the agent's last message. `boot` changes when the server restarts, and `seq` starts over then. Call it every few seconds to stay in charge.
 - `POST /api/attention/tabs/:id` with `{ "seq": <from renew>, "flash": true|false }` starts or clears that tab's flash. It is refused (409) if the tab has asked for something else since.
 - `POST /api/attention/release` hands the decision back. So does not renewing. Whatever was not decided flashes then.
 - `POST /api/sessions/:id/focus` brings a session's tab to the front.

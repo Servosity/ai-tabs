@@ -630,10 +630,21 @@ function connectControlWs() {
 
       case 'clear-attention':
         eachTabOfSession(msg.sessionId, (state, tab) => {
-          tab.view.webContents.executeJavaScript('if(window._clearAttention)window._clearAttention()').catch(() => {});
-          if (!tab.flashing) return;
           tab.flashing = false;
           if (!state.win.isDestroyed() && !state.tabs.some((t) => t.flashing)) state.win.flashFrame(false);
+          sendTabsUpdate(state);
+        });
+        break;
+
+      case 'flash-tab':
+        // Decided by a program that looked at it, so not left to the title:
+        // the page may think it is idle already, and a title that just
+        // changed is held back as a flap.
+        eachTabOfSession(msg.sessionId, (state, tab) => {
+          if (tab.muted) return;
+          if (!state.win.isFocused()) state.win.flashFrame(true);
+          if (tab.id === state.activeTabId || tab.flashing) return;
+          tab.flashing = true;
           sendTabsUpdate(state);
         });
         break;
