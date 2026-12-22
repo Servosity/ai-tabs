@@ -1516,6 +1516,13 @@
                 // The agent stopped drawing: an image still on screen can get its rows now.
                 if (inlineMarks && msg.type === 'idle') inlineMarks.settled();
                 break;
+              case 'clear-attention':
+                markActive();
+                break;
+              case 'settled':
+                // The agent stopped, but whether that is worth a flash is being decided elsewhere.
+                if (inlineMarks) inlineMarks.settled();
+                break;
               case 'statusline':
                 slStats = msg.stats;
                 slRender();
