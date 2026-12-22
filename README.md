@@ -233,9 +233,20 @@ ai-tabs brings itself back without an outside helper. The server owns the termin
 
 Plain shells and agents with no resume support are not reopened. A deliberate quit reopens nothing. What happened and why is in `data/crash.log` (crashes, reopens, restores, what a waiting update is waiting for); main-process crash dumps are under the app's `Crashpad` folder.
 
-`GET /api/version` returns a `capabilities` array naming what the running server does by itself: `relaunch-window`, `restore-tabs`, `apply-update`. `GET /api/tabs` shows the saved list. `POST /api/open-tab` accepts `agent` with `resume` (that agent's own session id) and an optional one-line `prompt`, and opens a normal agent tab on that session.
+`GET /api/version` returns a `capabilities` array naming what the running server does by itself: `attention-manager`, `relaunch-window`, `restore-tabs`, `apply-update`. `GET /api/tabs` shows the saved list. `POST /api/open-tab` accepts `agent` with `resume` (that agent's own session id) and an optional one-line `prompt`, and opens a normal agent tab on that session.
 
 Every tab's `CC_TABS_WINDOW_ID` names the tab itself (`tab-<id>`), not the window it started in. A script in that tab sends it back as `windowId`, and the new tab opens in whatever window the calling tab is in at that moment, even after it was dragged to another window. A numeric `sessionId` naming a live tab works the same way; a non-numeric one (an orchestrator's UUID) is ignored for routing.
+
+### Letting another program decide which tabs flash
+
+By default a tab flashes for every finished turn, question, plan and permission prompt. A program on the same machine can take that decision over:
+
+- `POST /api/attention/renew` takes over for 30 seconds and returns every tab that wants attention: why, and the end of the agent's last message. Call it every few seconds to stay in charge.
+- `POST /api/attention/tabs/:id` with `{ "seq": <from renew>, "flash": true|false }` starts or clears that tab's flash. It is refused (409) if the tab has asked for something else since.
+- `POST /api/attention/release` hands the decision back. So does not renewing. Whatever was not decided flashes then.
+- `POST /api/sessions/:id/focus` brings a session's tab to the front.
+
+Agents that ai-tabs has no hooks for keep flashing by themselves. `attention-manager` in `capabilities` says the server has this.
 
 ## Port
 

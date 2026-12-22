@@ -628,6 +628,20 @@ function connectControlWs() {
         break;
       }
 
+      case 'clear-attention':
+        eachTabOfSession(msg.sessionId, (state, tab) => {
+          tab.view.webContents.executeJavaScript('if(window._clearAttention)window._clearAttention()').catch(() => {});
+          if (!tab.flashing) return;
+          tab.flashing = false;
+          if (!state.win.isDestroyed() && !state.tabs.some((t) => t.flashing)) state.win.flashFrame(false);
+          sendTabsUpdate(state);
+        });
+        break;
+
+      case 'focus-tab':
+        eachTabOfSession(msg.sessionId, (state, tab) => focusTabFromNotification(state, tab.id));
+        break;
+
       case 'close-tab': {
         const wantedSid = msg.sessionId;
         const windowId = msg.windowId != null ? parseInt(msg.windowId, 10) : null;
@@ -1473,6 +1487,23 @@ function maybeNotifyAttention(tab, state, episodeStart) {
         onClick: () => focusTabFromNotification(state, tab.id),
       });
     });
+}
+
+/**
+ * Run `fn` on each tab showing a session. Only the tab's page knows which
+ * session it has, so it is asked, and `fn` runs a moment later.
+ * @param {number} sessionId
+ * @param {(state: object, tab: object) => void} fn
+ */
+function eachTabOfSession(sessionId, fn) {
+  for (const state of windows.values()) {
+    for (const tab of state.tabs) {
+      if (tab.view.webContents.isDestroyed()) continue;
+      tab.view.webContents.executeJavaScript('window._sessionId').then((sid) => {
+        if (sid === sessionId && !state.win.isDestroyed() && state.tabs.includes(tab)) fn(state, tab);
+      }).catch(() => {});
+    }
+  }
 }
 
 /** Notification click: bring the window forward and land on the tab. */

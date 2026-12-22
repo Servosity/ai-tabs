@@ -21,6 +21,7 @@ const storeMigrate = require('./lib/store-migrate');
 const { trashDirSync } = require('./lib/trash');
 const { createNotificationRouter } = require('./lib/notification-bridge');
 const { createAttentionRouter } = require('./lib/attention-hook');
+const { createAttentionManager, createAttentionManagerRouter } = require('./lib/attention-manager');
 const commandLaunch = require('./lib/command-launch');
 const {
   pickOpenTabTarget, openTabClaimStatus, resolveCallerWindowId, tabWindowToken,
@@ -330,7 +331,7 @@ const recoveryLog = createCrashLog({
 // tools check on GET /api/version before doing the same thing themselves.
 // A name is listed only when the ability is live in this process.
 const CAN_LAUNCH_APP = appRecovery.canLaunchApp() && !HEADLESS;
-const capabilities = [];
+const capabilities = ['attention-manager'];
 if (CAN_LAUNCH_APP) capabilities.push('relaunch-window', 'apply-update');
 
 // ── Reopening a window that died (lib/app-recovery.js) ──
@@ -626,6 +627,16 @@ function notifySessionsChanged() {
   }
 }
 
+/** Tell every connected desktop app. @returns {boolean} whether there was one */
+function sendToApps(msg) {
+  const text = JSON.stringify(msg);
+  let sent = false;
+  for (const client of controlClients) {
+    if (client.readyState === 1) { client.send(text); sent = true; }
+  }
+  return sent;
+}
+
 function broadcastAll(msg) {
   const json = JSON.stringify(msg);
   for (const clients of sessionClients.values()) {
@@ -698,8 +709,18 @@ app.use('/api', authMiddleware);
 // site the user visits from driving the control API via that exemption.
 app.use('/api', originGuard);
 
+// Which tabs flash: ai-tabs decides, unless a local program has taken over.
+const attentionManager = createAttentionManager({
+  flash: (id, reason) => broadcastToSession(id, { type: 'idle', sessionId: id, reason: reason || null }),
+  clearFlash: (id) => sendToApps({ type: 'clear-attention', sessionId: id }),
+});
+
 // Notification bridge (for CC's hook system)
-app.use('/api', createNotificationRouter(broadcastAll, pushNotifier));
+// It cannot say which tab it means, so it flashes nothing while a manager
+// decides that tab by tab (lib/attention-manager.js).
+app.use('/api', createNotificationRouter((msg) => {
+  if (!attentionManager.active()) broadcastAll(msg);
+}, pushNotifier));
 
 // Attention hooks — Claude Code's Stop / Notification / PreToolUse hooks
 // (pointed at scripts/attention-forward.js) POST here when the session wants
@@ -708,11 +729,17 @@ app.use('/api', createNotificationRouter(broadcastAll, pushNotifier));
 // nothing on the PTY, so the prompt detector has nothing to see.
 app.use('/api', createAttentionRouter({
   isLive: (id) => ptyManager.sessions.has(id),
-  signal: (id, reason) => broadcastToSession(id, { type: 'idle', sessionId: id, reason: reason || null }),
+  signal: (id, reason, payload) => {
+    if (attentionManager.active()) broadcastToSession(id, { type: 'settled', sessionId: id });
+    attentionManager.signal(id, reason, payload);
+  },
   onEvent: (id, payload) => {
+    if (payload.hook_event_name === 'UserPromptSubmit') attentionManager.settled(id);
     if (agentState.applyHook(id, payload).started) sayFirstPrompt(id, AGENT_SETTLE_MS);
   },
 }));
+
+app.use('/api', createAttentionManagerRouter(attentionManager));
 
 // Media hooks + image serving (see lib/media/router.js). Mounted before the
 // global 1mb JSON parser: screenshots arrive as multi-hundred-KB base64.
@@ -1317,13 +1344,20 @@ app.post('/api/sessions/:id/kill', (req, res) => {
  * @returns {boolean} whether any app was told
  */
 function sendCloseTab(id, windowId) {
-  const closeMsg = JSON.stringify({ type: 'close-tab', sessionId: id, windowId });
-  let dispatched = false;
-  for (const client of controlClients) {
-    if (client.readyState === 1) { client.send(closeMsg); dispatched = true; }
-  }
-  return dispatched;
+  return sendToApps({ type: 'close-tab', sessionId: id, windowId });
 }
+
+// API: bring a session's tab to the front. For programs on this machine: it
+// moves the user's screen.
+app.post('/api/sessions/:id/focus', (req, res) => {
+  if (!LOOPBACK_ADDRESSES.has(req.socket.remoteAddress)) return res.status(403).json({ error: 'local only' });
+  const id = parseInt(req.params.id, 10);
+  if (!ptyManager.sessions.has(id)) return res.status(404).json({ error: 'Session not found' });
+  if (!sendToApps({ type: 'focus-tab', sessionId: id, windowId: sessionWindows.get(id) || null })) {
+    return res.status(503).json({ error: 'No Electron control client connected' });
+  }
+  res.json({ ok: true });
+});
 
 // API: close the Electron tab hosting a session (also kills the PTY).
 // Lets a Claude Code session running inside ai-tabs close its own tab via
@@ -1590,6 +1624,7 @@ function createSession(msg, ws) {
       lastOutputAt.delete(id);
       readyTyper.end(id);
       agentState.forget(id);
+      attentionManager.settled(id);
       const unsaid = firstPrompts.get(id);
       if (unsaid) { clearTimeout(unsaid.timer); firstPrompts.delete(id); }
       closingSessions.delete(id);
