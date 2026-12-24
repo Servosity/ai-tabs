@@ -2,7 +2,7 @@
 // the server does with it is in tab-owners-server.test.js.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createCloseReporter } = require('../lib/tab-close');
+const { createCloseReporter, closeWindowPages } = require('../lib/tab-close');
 
 test('a close is sent on every reconnect until the server confirms it', () => {
   const sent = [];
@@ -22,4 +22,21 @@ test('a close is sent on every reconnect until the server confirms it', () => {
   reporter.confirmed(36);
   reporter.flush();
   assert.strictEqual(sent.length, 2);
+});
+
+// Electron keeps the page of every view in a closed BaseWindow running, so
+// each one left out here is a renderer process that stays until the app quits.
+test('a closed window takes all its pages with it, and only its own', () => {
+  const view = (destroyed = false) => {
+    const wc = { closed: 0, isDestroyed: () => destroyed, close() { this.closed++; } };
+    return { webContents: wc };
+  };
+  const state = { tabBarView: view(), ticketView: view(), tabs: [{ view: view() }, { view: view(true) }] };
+  const movedOut = view(); // dragged to another window: no longer in state.tabs
+
+  closeWindowPages(state);
+
+  const closed = [state.tabBarView, state.ticketView, ...state.tabs.map((t) => t.view), movedOut]
+    .map((v) => v.webContents.closed);
+  assert.deepStrictEqual(closed, [1, 1, 1, 0, 0]);
 });

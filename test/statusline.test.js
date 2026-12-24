@@ -7,6 +7,7 @@ const path = require('path');
 const { ClaudeParser, slugForCwd } = require('../lib/statusline/claude-parser');
 const { CodexParser } = require('../lib/statusline/codex-parser');
 const { createParser, StatuslineManager, ensureHookSettingsFile } = require('../lib/statusline');
+const { readBranch } = require('../lib/statusline/git-branch');
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -355,4 +356,29 @@ test('createParser maps agents to parsers, generic gets none', () => {
   assert.ok(createParser({ id: 'my-claude-fork', statusline: 'claude' }, cwd, Date.now()) instanceof ClaudeParser);
   assert.strictEqual(createParser({ id: 'gemini', statusline: null }, cwd, Date.now()), null);
   assert.strictEqual(createParser(null, cwd, Date.now()), null);
+});
+
+// ── Git branch ──
+
+// Read from .git, never by starting git: it was started per folder every few
+// seconds and killed when slow, and each kill could leave a git.exe behind.
+test('the branch is read from the repo\'s HEAD, from any folder in it, a worktree included', async () => {
+  const root = tmpDir('branch-');
+  const head = (dir, text) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'HEAD'), text);
+  };
+  head(path.join(root, 'repo', '.git'), 'ref: refs/heads/fix/some-thing\n');
+  fs.mkdirSync(path.join(root, 'repo', 'src', 'deep'), { recursive: true });
+  head(path.join(root, 'repo', '.git', 'worktrees', 'wt'), 'ref: refs/heads/other\n');
+  fs.mkdirSync(path.join(root, 'wt'));
+  fs.writeFileSync(path.join(root, 'wt', '.git'), 'gitdir: ../repo/.git/worktrees/wt\n');
+  head(path.join(root, 'detached', '.git'), '7f3c1d2e\n');
+
+  const read = (...parts) => readBranch(path.join(root, ...parts));
+  assert.strictEqual(await read('repo'), 'fix/some-thing');
+  assert.strictEqual(await read('repo', 'src', 'deep'), 'fix/some-thing');
+  assert.strictEqual(await read('wt'), 'other');
+  assert.strictEqual(await read('detached'), null);
+  assert.strictEqual(await read('missing'), null);
 });

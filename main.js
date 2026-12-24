@@ -25,6 +25,8 @@ const LAYOUT_REPORT_DELAY_MS = 1000;
 const TERMINAL_URL_RE = /[?&](cwd|sessionId)=/;
 // A dead local server is started again, but not in a tight loop.
 const SERVER_RESPAWN_MIN_GAP_MS = 15 * 1000;
+// After a crash, how long the dead run's processes get to end by themselves.
+const LEFT_BEHIND_DELAY_MS = 90 * 1000;
 // How long a server is given to say which version it is.
 const VERSION_TIMEOUT_MS = 3 * 1000;
 const APP_ICON = path.join(__dirname, 'ai-tabs.ico');
@@ -35,7 +37,7 @@ const SETTINGS_FILE = path.join(__dirname, 'data', 'settings.json');
 // userData; no argument means the picker decides (see whenReady).
 const servers = require('./lib/servers');
 const clientIdentity = require('./lib/client-identity');
-const { createCloseReporter } = require('./lib/tab-close');
+const { createCloseReporter, closeWindowPages } = require('./lib/tab-close');
 const { sessionsToAdopt } = require('./lib/session-mirror');
 const crypto = require('crypto');
 const SERVERS_FILE = path.join(app.getPath('userData'), 'servers.json');
@@ -136,6 +138,7 @@ if (debugLog._enabled) {
 // ── Crash trace ── local minidumps, lost child processes, uncaught errors and
 // a marker that shows on the next start when this run ended without quitting.
 const { createCrashLog, watchElectron } = require('./lib/crash-log');
+const { endLeftBehind } = require('./lib/process-tree');
 const crashLog = createCrashLog({
   file: path.join(__dirname, 'data', 'crash.log'),
   runsDir: path.join(__dirname, 'data', 'runs'),
@@ -153,6 +156,12 @@ watchElectron(crashLog, require('electron'), {
     for (const state of windows.values()) tabs += state.tabs.length;
     return { windows: windows.size, tabs };
   },
+  // What a crashed run left running. Its processes normally end by themselves
+  // within a minute or so; only a stuck one is still there after the delay.
+  onUnclean: (runs) => setTimeout(() => endLeftBehind(runs, {
+    exe: process.execPath,
+    onEnded: (pids) => crashLog.record('left-behind-ended', { pids }),
+  }), LEFT_BEHIND_DELAY_MS).unref(),
 });
 
 // ── GPU process crash ── a driver reset takes the GPU process down and leaves
@@ -1080,8 +1089,7 @@ function createWindow(opts = {}) {
       }
     }
     windows.delete(winId);
-    // A BaseWindow does not destroy its child views' pages.
-    if (!ticketView.webContents.isDestroyed()) ticketView.webContents.close();
+    closeWindowPages(state);
     reportControlWindows();
     // Destroy ghost overlay when last user window closes so app can quit
     if (windows.size === 0 && ghostWin && !ghostWin.isDestroyed()) {

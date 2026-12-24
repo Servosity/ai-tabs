@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  endTree, endTreesSync, reapConsoleHost,
+  endTree, endTreesSync, reapConsoleHost, leftBehind, endLeftBehind,
   parseSnapshot, descendants, consoleHostOf, killScript,
   CLOCK_SLACK_MS,
 } = require('../lib/process-tree');
@@ -203,4 +203,46 @@ test('nothing below the shell, a failed read, or not Windows: no kill, console s
     endTree(shell, () => closed++, { platform, run });
     assert.strictEqual(closed, 1);
   }
+});
+
+// A page process that was suspended when its app crashed never notices the app
+// is gone. The next start ends it, and must not touch the session server,
+// which is the same exe with the same dead parent and holds the live sessions.
+test('after a crash only the dead run\'s own page, GPU and utility processes are left-overs', () => {
+  const run = { pid: 500, startedAt: 10_000, lastAlive: 90_000 };
+  // name holds the command line: the exe, then what follows it.
+  const row = (pid, type, over = {}) => ({
+    pid, ppid: 500, created: 20_000, name: `"c:\\my apps\\ai-tabs.exe" --type=${type} --lang=en-us`, ...over,
+  });
+  const server = '"c:\\--type=renderer x\\ai-tabs.exe" "c:\\a --type=renderer b\\server.js"';
+  const rows = [
+    row(1, 'renderer'), row(2, 'gpu-process'), row(3, 'utility'),
+    row(4, '', { name: server }), // the detached session server, in awkward folders
+    row(9, '', { name: server.replaceAll('"', '') }),
+    row(5, 'crashpad-handler'), // may still be writing the crash's dump
+    row(6, 'renderer', { ppid: 501 }), // another window's page
+    row(7, 'renderer', { created: 5_000 }), // pid 500 was another process then
+    row(8, 'renderer', { created: 900_000 }), // and another one since
+  ];
+  assert.deepStrictEqual(leftBehind(rows, [run]).map((t) => t.pid), [1, 2, 3]);
+
+  const reused = [...rows, { pid: 500, ppid: 9, created: 15_000, name: '' }];
+  assert.deepStrictEqual(leftBehind(reused, [run]), [], 'the parent pid is a running app');
+  assert.deepStrictEqual(leftBehind(rows, [{ pid: 500 }]), [], 'a run whose times are unknown');
+});
+
+test('left-overs are looked for only after a crash, and killed by pid and creation time', () => {
+  const calls = [];
+  const ended = [];
+  const run = (cmd, args, opts, done) => {
+    calls.push(args.at(-1));
+    done(null, calls.length === 1 ? `7,500,${(20_000 + 11644473600000) * 10000},x.exe --type=renderer\r\n` : '');
+  };
+  const opts = { exe: 'C:\\x\\ai-tabs.exe', run, platform: 'win32', onEnded: (pids) => ended.push(pids) };
+  endLeftBehind([], opts);
+  assert.strictEqual(calls.length, 0);
+
+  endLeftBehind([{ pid: 500, startedAt: 10_000, lastAlive: 90_000 }], opts);
+  assert.strictEqual(calls[1], killScript([{ pid: 7, created: 20_000 }]));
+  assert.deepStrictEqual(ended, [[7]]);
 });
